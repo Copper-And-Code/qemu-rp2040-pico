@@ -1,0 +1,840 @@
+/*
+ * Raspberry Pi RP2350 (Arm side) and the raspi-pico2 machine.
+ *
+ * A functional model for running Pico SDK firmware (MicroPython in
+ * particular) without the mask ROM:
+ *  - core 0, a Cortex-M33 with FPU, starting Secure at the image's vector
+ *    table at the start of flash (the bootrom's job is skipped);
+ *  - a synthetic ROM whose function table answers rom_func_lookup() with
+ *    stubs calling the "ROM service" device below (flash erase and program,
+ *    sys info, reboot...); unknown codes get a stub that logs and returns 0;
+ *  - 520 KiB SRAM, 16 MiB XIP flash with its uncached aliases, loaded from
+ *    -kernel (UF2 or raw image);
+ *  - UART0/1 (PL011), TIMER0/1 (alarms and interrupts), SIO (GPIO, FIFO,
+ *    spinlocks);
+ *  - every other APB/AHB peripheral as register storage honouring the
+ *    atomic XOR/SET/CLR aliases, with the ready/done bits the SDK waits on
+ *    (resets, oscillators, PLLs, clock muxes).
+ *
+ * RP2350_DBG in the environment prints the reads only the register storage
+ * answers (address, count and guest PC at powers of two: a polling loop
+ * stands out) and the ROM lookups.
+ *
+ * Copper and Code, 2026. Built on the RP2040 machine of this tree
+ * (Gilles Grimaud's series, from Alex Bennée's RFC).
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#include "qemu/osdep.h"
+#include "qemu/units.h"
+#include "qemu/log.h"
+#include "qemu/timer.h"
+#include "qemu/error-report.h"
+#include "qapi/error.h"
+#include "hw/arm/boot.h"
+#include "hw/arm/armv7m.h"
+#include "hw/char/pl011.h"
+#include "hw/core/boards.h"
+#include "hw/core/clock.h"
+#include "hw/core/qdev-clock.h"
+#include "hw/core/qdev-properties.h"
+#include "hw/core/irq.h"
+#include "hw/core/sysbus.h"
+#include "system/address-spaces.h"
+#include "system/runstate.h"
+#include "system/system.h"
+#include "target/arm/cpu.h"
+#include "target/arm/cpu-qom.h"
+#include "qom/object.h"
+
+#define RP2350_ROM_BASE       0x00000000
+#define RP2350_ROM_SIZE       (32 * KiB)
+#define RP2350_XIP_BASE       0x10000000
+#define RP2350_XIP_SRAM_BASE  0x13ffc000
+#define RP2350_XIP_NOCACHE    0x14000000
+#define RP2350_XIP_MAINT      0x18000000
+#define RP2350_XIP_NOTRANSLATE 0x1c000000
+#define RP2350_FLASH_SIZE     (16 * MiB)
+#define RP2350_SRAM_BASE      0x20000000
+#define RP2350_SRAM_SIZE      0x82000
+#define RP2350_APB_BASE       0x40000000
+#define RP2350_AHB_BASE       0x50000000
+#define RP2350_UART0_BASE     0x40070000
+#define RP2350_UART1_BASE     0x40078000
+#define RP2350_TIMER0_BASE    0x400b0000
+#define RP2350_TIMER1_BASE    0x400b8000
+#define RP2350_SIO_BASE       0xd0000000
+#define RP2350_SVC_BASE       0x5ffe0000
+
+#define RP2350_NUM_IRQS       52
+#define RP2350_TIMER0_IRQ_0   0
+#define RP2350_TIMER1_IRQ_0   4
+#define RP2350_UART0_IRQ      33
+#define RP2350_UART1_IRQ      34
+
+#define RP2350_SYS_HZ         150000000
+
+/* ---- Synthetic ROM ----------------------------------------------------- */
+
+/*
+ * One stub: args r0-r3 to the service device, its index to +0x10, the
+ * result from +0x14 (arm-none-eabi-as, cortex-m33):
+ *   ldr.w ip, base; stmia.w ip, {r0-r3}; movs r0, #N;
+ *   str.w r0, [ip, #16]; ldr.w r0, [ip, #20]; bx lr; base: .word SVC
+ */
+static const uint8_t rp2350_rom_stub[24] = {
+    0xdf, 0xf8, 0x10, 0xc0, 0x8c, 0xe8, 0x0f, 0x00, 0x00, 0x20, 0xcc, 0xf8,
+    0x10, 0x00, 0xdc, 0xf8, 0x14, 0x00, 0x70, 0x47, 0x00, 0x00, 0xfe, 0x5f
+};
+#define RP2350_ROM_STUB_IMM      8
+#define RP2350_ROM_LOOKUP_OFFSET 0x16   /* BOOTROM_TABLE_LOOKUP_OFFSET (Arm) */
+#define RP2350_ROM_LOOKUP_STUB   0x100
+#define RP2350_ROM_FUNC_STUBS    0x200
+#define RP2350_ROM_MAX_FUNCS     64
+#define RP2350_SVC_LOOKUP        0x7f
+#define RT_FLAG_DATA             0x0040
+
+#define ROM_CODE(a, b) ((uint32_t)(a) | ((uint32_t)(b) << 8))
+
+/* ---- Register storage (every peripheral without a model) --------------- */
+
+typedef struct RP2350RegFile {
+    GHashTable *regs;          /* address (alias bits cleared) -> value */
+    GHashTable *dbg_reads;     /* address -> count, RP2350_DBG only */
+} RP2350RegFile;
+
+/* ---- Timer ------------------------------------------------------------- */
+
+typedef struct RP2350Timer {
+    QEMUTimer *alarm_timer[4];
+    qemu_irq irq[4];
+    uint32_t alarm[4];
+    uint32_t armed;
+    uint32_t intr, inte, intf;
+    uint32_t latched_hi;
+    int64_t offset_us;
+} RP2350Timer;
+
+/* ---- Machine ----------------------------------------------------------- */
+
+#define TYPE_RASPI_PICO2_MACHINE MACHINE_TYPE_NAME("raspi-pico2")
+OBJECT_DECLARE_SIMPLE_TYPE(RaspiPico2MachineState, RASPI_PICO2_MACHINE)
+
+struct RaspiPico2MachineState {
+    MachineState parent_obj;
+
+    ARMv7MState armv7m;
+    PL011State uart[2];
+    Clock *sysclk;
+    Clock *perclk;
+
+    MemoryRegion rom, sram, flash, xip_sram;
+    MemoryRegion flash_nocache, flash_notranslate, xip_maint;
+    MemoryRegion apb, ahb, sio, svc;
+    MemoryRegion timer_mr[2];
+
+    uint8_t *flash_ptr;
+    RP2350RegFile rf;
+    RP2350Timer timer[2];
+
+    /* SIO */
+    uint32_t gpio_out, gpio_hi_out, gpio_oe, gpio_hi_oe;
+    GHashTable *sio_regs;
+
+    /* ROM services */
+    uint32_t svc_arg[4];
+    uint32_t svc_result;
+    uint32_t svc_code[RP2350_ROM_MAX_FUNCS];
+    int svc_count;
+
+    bool dbg;
+};
+
+static uint32_t rp2350_guest_pc(void)
+{
+    if (current_cpu) {
+        return ARM_CPU(current_cpu)->env.regs[15];
+    }
+    return 0;
+}
+
+/* ---- Register storage ---------------------------------------------------- */
+
+static uint32_t rf_get(RP2350RegFile *rf, uint32_t addr)
+{
+    return GPOINTER_TO_UINT(g_hash_table_lookup(rf->regs,
+                                                GUINT_TO_POINTER(addr)));
+}
+
+static void rf_set(RP2350RegFile *rf, uint32_t addr, uint32_t v)
+{
+    g_hash_table_insert(rf->regs, GUINT_TO_POINTER(addr), GUINT_TO_POINTER(v));
+}
+
+/* The value a register without a model reads: what was written, with the
+ * status bits the SDK polls for forced to "ready". */
+static uint32_t rp2350_ready_bits(RaspiPico2MachineState *s, uint32_t a,
+                                  uint32_t v, bool *known)
+{
+    *known = true;
+    switch (a) {
+    case 0x40000000:                    /* SYSINFO.CHIP_ID: RP2350 A2 */
+        return 0x20004927;
+    case 0x40000004:                    /* SYSINFO.PACKAGE_SEL: QFN80, RP2350B */
+        return 0;
+    case 0x40000008:                    /* SYSINFO.PLATFORM: ASIC */
+        return 0x2;
+    case 0x40020008:                    /* RESETS.RESET_DONE = ~RESET */
+        return ~rf_get(&s->rf, 0x40020000) & 0x1fffffff;
+    case 0x40048004:                    /* XOSC.STATUS: stable, enabled */
+        return v | 0x80001000;
+    case 0x40050000:                    /* PLL_SYS.CS: locked */
+    case 0x40058000:                    /* PLL_USB.CS */
+        return v | 0x80000000;
+    case 0x400e8018:                    /* ROSC.STATUS: stable, enabled */
+        return v | 0x80001000;
+    }
+    /* IO_QSPI.GPIO_QSPI_*_STATUS (every 8 bytes from 0x00): the pads idle
+     * high, OUTTOPAD set (rp2_flash waits for the deasserted chip select). */
+    if (a >= 0x40030000 && a < 0x40030040 && (a & 7) == 0) {
+        return v | 0x200;
+    }
+    /* BOOTRAM.BOOTLOCK0-7 (0x80c-0x828): a read acquires (non-zero), one core: always. */
+    if (a >= 0x400e080c && a < 0x400e082c) {
+        return 1u << ((a - 0x400e080c) / 4);
+    }
+    /* CLOCKS.CLK_*_SELECTED: the source CTRL.SRC names, one-hot, on the
+     * glitchless muxes (REF: bits 0-1, SYS: bit 0); 1 on the others. Clock
+     * order: GPOUT0-3, REF, SYS, PERI, HSTX, USB, ADC; 0xc apart. */
+    if (a >= 0x40010008 && a < 0x40010008 + 10 * 0xc && (a - 0x40010008) % 0xc == 0) {
+        int clk = (a - 0x40010008) / 0xc;
+        uint32_t ctrl = rf_get(&s->rf, a - 8);
+        if (clk == 4) {
+            return 1u << (ctrl & 3);
+        }
+        if (clk == 5) {
+            return 1u << (ctrl & 1);
+        }
+        return 1;
+    }
+    *known = false;
+    return v;
+}
+
+static uint64_t rp2350_rf_read(void *opaque, hwaddr off, unsigned size,
+                               uint32_t base)
+{
+    RaspiPico2MachineState *s = opaque;
+    uint32_t a = (base + off) & ~0x3000u & ~3u;
+    bool known;
+    uint32_t v = rp2350_ready_bits(s, a, rf_get(&s->rf, a), &known);
+
+    if (s->dbg && !known) {
+        gpointer key = GUINT_TO_POINTER(a);
+        guint n = GPOINTER_TO_UINT(g_hash_table_lookup(s->rf.dbg_reads, key)) + 1;
+        g_hash_table_insert(s->rf.dbg_reads, key, GUINT_TO_POINTER(n));
+        if ((n & (n - 1)) == 0) {
+            fprintf(stderr, "RP2350DBG read %08x = %08x x%u pc=%08x\n",
+                    a, v, n, rp2350_guest_pc());
+        }
+    }
+    return v >> ((off & 3) * 8);
+}
+
+static void rp2350_rf_write(void *opaque, hwaddr off, uint64_t value,
+                            unsigned size, uint32_t base)
+{
+    RaspiPico2MachineState *s = opaque;
+    uint32_t addr = base + off;
+    uint32_t a = addr & ~0x3000u & ~3u;
+    uint32_t old = rf_get(&s->rf, a);
+    uint32_t v = value << ((addr & 3) * 8);
+
+    switch ((addr >> 12) & 3) {
+    case 1: v = old ^ v; break;
+    case 2: v = old | v; break;
+    case 3: v = old & ~v; break;
+    default:
+        if (size < 4) {
+            uint32_t mask = (size == 1 ? 0xffu : 0xffffu) << ((addr & 3) * 8);
+            v = (old & ~mask) | (v & mask);
+        }
+        break;
+    }
+    rf_set(&s->rf, a, v);
+}
+
+static uint64_t rp2350_apb_read(void *opaque, hwaddr off, unsigned size)
+{
+    return rp2350_rf_read(opaque, off, size, RP2350_APB_BASE);
+}
+
+static void rp2350_apb_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
+{
+    rp2350_rf_write(opaque, off, v, size, RP2350_APB_BASE);
+}
+
+static uint64_t rp2350_ahb_read(void *opaque, hwaddr off, unsigned size)
+{
+    return rp2350_rf_read(opaque, off, size, RP2350_AHB_BASE);
+}
+
+static void rp2350_ahb_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
+{
+    rp2350_rf_write(opaque, off, v, size, RP2350_AHB_BASE);
+}
+
+static const MemoryRegionOps rp2350_apb_ops = {
+    .read = rp2350_apb_read,
+    .write = rp2350_apb_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+static const MemoryRegionOps rp2350_ahb_ops = {
+    .read = rp2350_ahb_read,
+    .write = rp2350_ahb_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+/* Writes to the XIP cache maintenance window: nothing to maintain. */
+static uint64_t rp2350_ignore_read(void *opaque, hwaddr off, unsigned size)
+{
+    return 0;
+}
+
+static void rp2350_ignore_write(void *opaque, hwaddr off, uint64_t v,
+                                unsigned size)
+{
+}
+
+static const MemoryRegionOps rp2350_ignore_ops = {
+    .read = rp2350_ignore_read,
+    .write = rp2350_ignore_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+/* ---- Timer ------------------------------------------------------------- */
+
+static uint64_t rp2350_timer_now(RP2350Timer *t)
+{
+    return qemu_clock_get_us(QEMU_CLOCK_VIRTUAL) + t->offset_us;
+}
+
+static void rp2350_timer_update_irq(RP2350Timer *t)
+{
+    uint32_t ints = (t->intr | t->intf) & t->inte;
+
+    for (int i = 0; i < 4; i++) {
+        qemu_set_irq(t->irq[i], (ints >> i) & 1);
+    }
+}
+
+static void rp2350_timer_arm(RP2350Timer *t, int n)
+{
+    uint64_t now = rp2350_timer_now(t);
+    uint32_t delta = t->alarm[n] - (uint32_t)now;
+    int64_t when = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                   (int64_t)delta * 1000;
+
+    timer_mod_ns(t->alarm_timer[n], when);
+}
+
+typedef struct RP2350AlarmCb {
+    RP2350Timer *t;
+    int n;
+} RP2350AlarmCb;
+
+static void rp2350_timer_alarm_cb(void *opaque)
+{
+    RP2350AlarmCb *cb = opaque;
+    RP2350Timer *t = cb->t;
+
+    if (t->armed & (1u << cb->n)) {
+        t->armed &= ~(1u << cb->n);
+        t->intr |= 1u << cb->n;
+        rp2350_timer_update_irq(t);
+    }
+}
+
+static uint64_t rp2350_timer_read(void *opaque, hwaddr off, unsigned size)
+{
+    RP2350Timer *t = opaque;
+    uint64_t now = rp2350_timer_now(t);
+
+    switch (off & 0xfff) {
+    case 0x08: return t->latched_hi;                     /* TIMEHR */
+    case 0x0c: t->latched_hi = now >> 32; return (uint32_t)now;  /* TIMELR */
+    case 0x10: case 0x14: case 0x18: case 0x1c:
+        return t->alarm[((off & 0xfff) - 0x10) / 4];
+    case 0x20: return t->armed;
+    case 0x24: return now >> 32;                         /* TIMERAWH */
+    case 0x28: return (uint32_t)now;                     /* TIMERAWL */
+    case 0x3c: return t->intr;
+    case 0x40: return t->inte;
+    case 0x44: return t->intf;
+    case 0x48: return (t->intr | t->intf) & t->inte;
+    default: return 0;
+    }
+}
+
+static uint32_t rp2350_alias_op(hwaddr off, uint32_t old, uint32_t v)
+{
+    switch ((off >> 12) & 3) {
+    case 1: return old ^ v;
+    case 2: return old | v;
+    case 3: return old & ~v;
+    default: return v;
+    }
+}
+
+static void rp2350_timer_write(void *opaque, hwaddr off, uint64_t value,
+                               unsigned size)
+{
+    RP2350Timer *t = opaque;
+    uint32_t v = value;
+    hwaddr r = off & 0xfff;
+
+    switch (r) {
+    case 0x04: {                                         /* TIMELW */
+        uint64_t now = rp2350_timer_now(t);
+        uint64_t want = ((uint64_t)t->latched_hi << 32) | v;
+        t->offset_us += want - now;
+        break;
+    }
+    case 0x00: t->latched_hi = v; break;                 /* TIMEHW */
+    case 0x10: case 0x14: case 0x18: case 0x1c: {
+        int n = (r - 0x10) / 4;
+        t->alarm[n] = rp2350_alias_op(off, t->alarm[n], v);
+        t->armed |= 1u << n;
+        rp2350_timer_arm(t, n);
+        break;
+    }
+    case 0x20:                                           /* ARMED: w1c */
+        t->armed &= ~v;
+        for (int n = 0; n < 4; n++) {
+            if (v & (1u << n)) {
+                timer_del(t->alarm_timer[n]);
+            }
+        }
+        break;
+    case 0x3c: t->intr &= ~v; break;                     /* INTR: w1c */
+    case 0x40: t->inte = rp2350_alias_op(off, t->inte, v); break;
+    case 0x44: t->intf = rp2350_alias_op(off, t->intf, v); break;
+    default: break;
+    }
+    rp2350_timer_update_irq(t);
+}
+
+static const MemoryRegionOps rp2350_timer_ops = {
+    .read = rp2350_timer_read,
+    .write = rp2350_timer_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 4 },
+};
+
+/* ---- SIO --------------------------------------------------------------- */
+
+static uint64_t rp2350_sio_read(void *opaque, hwaddr off, unsigned size)
+{
+    RaspiPico2MachineState *s = opaque;
+
+    off &= 0x1ffff;
+    switch (off) {
+    case 0x000: return 0;                                /* CPUID: core 0 */
+    case 0x004: return s->gpio_out & s->gpio_oe;         /* GPIO_IN */
+    case 0x008: return s->gpio_hi_out & s->gpio_hi_oe & 0xffff;
+    case 0x010: return s->gpio_out;
+    case 0x014: return s->gpio_hi_out;
+    case 0x030: return s->gpio_oe;
+    case 0x034: return s->gpio_hi_oe;
+    case 0x050: return 0x2;                              /* FIFO_ST: RDY */
+    case 0x058: return 0;                                /* FIFO_RD */
+    case 0x05c: return 0;                                /* SPINLOCK_ST */
+    }
+    if (off >= 0x100 && off < 0x180) {
+        return 1u << ((off - 0x100) / 4);                /* spinlock taken */
+    }
+    return GPOINTER_TO_UINT(g_hash_table_lookup(s->sio_regs,
+                                                GUINT_TO_POINTER(off)));
+}
+
+static void rp2350_sio_write(void *opaque, hwaddr off, uint64_t value,
+                             unsigned size)
+{
+    RaspiPico2MachineState *s = opaque;
+    uint32_t v = value;
+
+    off &= 0x1ffff;
+    switch (off) {
+    case 0x010: s->gpio_out = v; return;
+    case 0x014: s->gpio_hi_out = v; return;
+    case 0x018: s->gpio_out |= v; return;
+    case 0x01c: s->gpio_hi_out |= v; return;
+    case 0x020: s->gpio_out &= ~v; return;
+    case 0x024: s->gpio_hi_out &= ~v; return;
+    case 0x028: s->gpio_out ^= v; return;
+    case 0x02c: s->gpio_hi_out ^= v; return;
+    case 0x030: s->gpio_oe = v; return;
+    case 0x034: s->gpio_hi_oe = v; return;
+    case 0x038: s->gpio_oe |= v; return;
+    case 0x03c: s->gpio_hi_oe |= v; return;
+    case 0x040: s->gpio_oe &= ~v; return;
+    case 0x044: s->gpio_hi_oe &= ~v; return;
+    case 0x048: s->gpio_oe ^= v; return;
+    case 0x04c: s->gpio_hi_oe ^= v; return;
+    }
+    if (off >= 0x100 && off < 0x180) {
+        return;                                          /* spinlock release */
+    }
+    g_hash_table_insert(s->sio_regs, GUINT_TO_POINTER((uint32_t)off),
+                        GUINT_TO_POINTER(v));
+}
+
+static const MemoryRegionOps rp2350_sio_ops = {
+    .read = rp2350_sio_read,
+    .write = rp2350_sio_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    /* get_core_num() reads CPUID with a byte load */
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+    .impl = { .min_access_size = 4, .max_access_size = 4 },
+};
+
+/* ---- ROM services ------------------------------------------------------ */
+
+static const char *rp2350_rom_name(uint32_t code)
+{
+    static char buf[3];
+    buf[0] = code & 0xff;
+    buf[1] = (code >> 8) & 0xff;
+    buf[2] = 0;
+    return buf;
+}
+
+static uint32_t rp2350_rom_lookup(RaspiPico2MachineState *s, uint32_t code,
+                                  uint32_t flags)
+{
+    int i;
+
+    if (flags & RT_FLAG_DATA) {
+        if (s->dbg) {
+            fprintf(stderr, "RP2350DBG rom data lookup %s (flags %x)\n",
+                    rp2350_rom_name(code), flags);
+        }
+        if (code == ROM_CODE('F', 'D')) {
+            /* flash devinfo, a writable halfword: in BOOTRAM */
+            return 0x400e03f0;
+        }
+        return 0;
+    }
+    for (i = 0; i < s->svc_count; i++) {
+        if (s->svc_code[i] == code) {
+            break;
+        }
+    }
+    if (i == s->svc_count) {
+        if (s->svc_count == RP2350_ROM_MAX_FUNCS) {
+            return 0;
+        }
+        s->svc_code[s->svc_count++] = code;
+    }
+    if (s->dbg) {
+        fprintf(stderr, "RP2350DBG rom lookup %s -> stub %d\n",
+                rp2350_rom_name(code), i);
+    }
+    return (RP2350_ROM_FUNC_STUBS + i * sizeof(rp2350_rom_stub)) | 1;
+}
+
+static uint32_t rp2350_rom_call(RaspiPico2MachineState *s, uint32_t code)
+{
+    uint32_t *a = s->svc_arg;
+
+    switch (code) {
+    case ROM_CODE('I', 'F'):    /* connect_internal_flash */
+    case ROM_CODE('E', 'X'):    /* flash_exit_xip */
+    case ROM_CODE('F', 'C'):    /* flash_flush_cache */
+    case ROM_CODE('C', 'X'):    /* flash_enter_cmd_xip */
+    case ROM_CODE('X', 'M'):    /* flash_select_xip_read_mode */
+    case ROM_CODE('R', 'A'):    /* flash_reset_address_trans */
+    case ROM_CODE('S', 'R'):    /* bootrom_state_reset */
+        return 0;
+    case ROM_CODE('R', 'E'):    /* flash_range_erase(addr, count, ...) */
+        if (a[0] < RP2350_FLASH_SIZE && a[1] <= RP2350_FLASH_SIZE - a[0]) {
+            memset(s->flash_ptr + a[0], 0xff, a[1]);
+        }
+        return 0;
+    case ROM_CODE('R', 'P'):    /* flash_range_program(addr, data, count) */
+        if (a[0] < RP2350_FLASH_SIZE && a[2] <= RP2350_FLASH_SIZE - a[0]) {
+            g_autofree uint8_t *buf = g_malloc(a[2]);
+            address_space_read(&address_space_memory, a[1],
+                               MEMTXATTRS_UNSPECIFIED, buf, a[2]);
+            for (uint32_t i = 0; i < a[2]; i++) {
+                s->flash_ptr[a[0] + i] &= buf[i];
+            }
+        }
+        return 0;
+    case ROM_CODE('R', 'B'):    /* reboot */
+        qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
+        return 0;
+    case ROM_CODE('G', 'S'): {  /* get_sys_info(buf, words, flags) */
+        /* SYS_INFO_CHIP_INFO (0x1): package, device id, wafer id. */
+        uint32_t out[4] = { a[2] & 0x1, 0, 0x2350cafe, 0x0c0ffee0 };
+        uint32_t n = MIN(a[1], 4u);
+        if (!(a[2] & 0x1)) {
+            n = MIN(n, 1u);
+        }
+        address_space_write(&address_space_memory, a[0],
+                            MEMTXATTRS_UNSPECIFIED, out, n * 4);
+        return n;
+    }
+    default:
+        if (s->dbg) {
+            fprintf(stderr, "RP2350DBG rom call %s (%08x %08x %08x %08x): "
+                    "not modelled, returns 0\n", rp2350_rom_name(code),
+                    a[0], a[1], a[2], a[3]);
+        }
+        return 0;
+    }
+}
+
+static uint64_t rp2350_svc_read(void *opaque, hwaddr off, unsigned size)
+{
+    RaspiPico2MachineState *s = opaque;
+
+    if (off < 16) {
+        return s->svc_arg[off / 4];
+    }
+    return off == 0x14 ? s->svc_result : 0;
+}
+
+static void rp2350_svc_write(void *opaque, hwaddr off, uint64_t value,
+                             unsigned size)
+{
+    RaspiPico2MachineState *s = opaque;
+
+    if (off < 16) {
+        s->svc_arg[off / 4] = value;
+    } else if (off == 0x10) {
+        if (value == RP2350_SVC_LOOKUP) {
+            s->svc_result = rp2350_rom_lookup(s, s->svc_arg[0], s->svc_arg[1]);
+        } else if (value < (uint64_t)s->svc_count) {
+            s->svc_result = rp2350_rom_call(s, s->svc_code[value]);
+        } else {
+            s->svc_result = 0;
+        }
+    }
+}
+
+static const MemoryRegionOps rp2350_svc_ops = {
+    .read = rp2350_svc_read,
+    .write = rp2350_svc_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 4 },
+};
+
+static void rp2350_build_rom(uint8_t *rom)
+{
+    uint16_t lookup = RP2350_ROM_LOOKUP_STUB | 1;
+
+    memset(rom, 0, RP2350_ROM_SIZE);
+    rom[0x10] = 'M';
+    rom[0x11] = 'u';
+    rom[0x12] = 2;      /* RP2350 */
+    rom[0x13] = 2;      /* ROM version: A2 */
+    memcpy(rom + RP2350_ROM_LOOKUP_OFFSET, &lookup, sizeof(lookup));
+    /* and at 0x18, where the RISC-V entry and older SDKs look */
+    memcpy(rom + 0x18, &lookup, sizeof(lookup));
+    memcpy(rom + RP2350_ROM_LOOKUP_STUB, rp2350_rom_stub, sizeof(rp2350_rom_stub));
+    rom[RP2350_ROM_LOOKUP_STUB + RP2350_ROM_STUB_IMM] = RP2350_SVC_LOOKUP;
+    for (int i = 0; i < RP2350_ROM_MAX_FUNCS; i++) {
+        uint8_t *p = rom + RP2350_ROM_FUNC_STUBS + i * sizeof(rp2350_rom_stub);
+        memcpy(p, rp2350_rom_stub, sizeof(rp2350_rom_stub));
+        p[RP2350_ROM_STUB_IMM] = i;
+    }
+}
+
+/* ---- Firmware image ---------------------------------------------------- */
+
+#define UF2_MAGIC0 0x0a324655
+#define UF2_MAGIC1 0x9e5d5157
+#define UF2_MAGIC_END 0x0ab16f30
+
+static void rp2350_load_image(RaspiPico2MachineState *s, const char *path)
+{
+    g_autofree gchar *data = NULL;
+    gsize len;
+    GError *gerr = NULL;
+
+    if (!g_file_get_contents(path, &data, &len, &gerr)) {
+        error_report("raspi-pico2: cannot read %s: %s", path, gerr->message);
+        g_error_free(gerr);
+        exit(1);
+    }
+    if (len >= 512 && ldl_le_p(data) == UF2_MAGIC0 &&
+        ldl_le_p(data + 4) == UF2_MAGIC1) {
+        for (gsize off = 0; off + 512 <= len; off += 512) {
+            const uint8_t *b = (const uint8_t *)data + off;
+            uint32_t flags = ldl_le_p(b + 8), target = ldl_le_p(b + 12);
+            uint32_t size = ldl_le_p(b + 16);
+
+            if (ldl_le_p(b) != UF2_MAGIC0 || ldl_le_p(b + 508) != UF2_MAGIC_END ||
+                (flags & 1) || size > 476) {
+                continue;
+            }
+            if (target >= RP2350_XIP_BASE &&
+                target + size <= RP2350_XIP_BASE + RP2350_FLASH_SIZE) {
+                memcpy(s->flash_ptr + target - RP2350_XIP_BASE, b + 32, size);
+            }
+        }
+    } else {
+        memcpy(s->flash_ptr, data, MIN(len, (gsize)RP2350_FLASH_SIZE));
+    }
+}
+
+/* ---- Machine ----------------------------------------------------------- */
+
+static void raspi_pico2_init(MachineState *machine)
+{
+    RaspiPico2MachineState *s = RASPI_PICO2_MACHINE(machine);
+    MemoryRegion *sysmem = get_system_memory();
+    DeviceState *armv7m;
+    static const hwaddr uart_base[2] = { RP2350_UART0_BASE, RP2350_UART1_BASE };
+    static const int uart_irq[2] = { RP2350_UART0_IRQ, RP2350_UART1_IRQ };
+    static RP2350AlarmCb alarm_cb[2][4];
+
+    s->dbg = getenv("RP2350_DBG") != NULL;
+    s->rf.regs = g_hash_table_new(NULL, NULL);
+    s->rf.dbg_reads = g_hash_table_new(NULL, NULL);
+    s->sio_regs = g_hash_table_new(NULL, NULL);
+
+    s->sysclk = clock_new(OBJECT(machine), "sysclk");
+    clock_set_hz(s->sysclk, RP2350_SYS_HZ);
+    s->perclk = clock_new(OBJECT(machine), "perclk");
+    clock_set_hz(s->perclk, RP2350_SYS_HZ);
+
+    /* Memory */
+    memory_region_init_rom(&s->rom, NULL, "rp2350.rom", RP2350_ROM_SIZE,
+                           &error_fatal);
+    rp2350_build_rom(memory_region_get_ram_ptr(&s->rom));
+    memory_region_add_subregion(sysmem, RP2350_ROM_BASE, &s->rom);
+
+    memory_region_init_ram(&s->sram, NULL, "rp2350.sram", RP2350_SRAM_SIZE,
+                           &error_fatal);
+    memory_region_add_subregion(sysmem, RP2350_SRAM_BASE, &s->sram);
+
+    memory_region_init_rom(&s->flash, NULL, "rp2350.flash", RP2350_FLASH_SIZE,
+                           &error_fatal);
+    s->flash_ptr = memory_region_get_ram_ptr(&s->flash);
+    memset(s->flash_ptr, 0xff, RP2350_FLASH_SIZE);
+    memory_region_add_subregion(sysmem, RP2350_XIP_BASE, &s->flash);
+    memory_region_init_alias(&s->flash_nocache, NULL, "rp2350.flash-nocache",
+                             &s->flash, 0, RP2350_FLASH_SIZE);
+    memory_region_add_subregion(sysmem, RP2350_XIP_NOCACHE, &s->flash_nocache);
+    memory_region_init_alias(&s->flash_notranslate, NULL,
+                             "rp2350.flash-notranslate", &s->flash, 0,
+                             RP2350_FLASH_SIZE);
+    memory_region_add_subregion(sysmem, RP2350_XIP_NOTRANSLATE,
+                                &s->flash_notranslate);
+    memory_region_init_io(&s->xip_maint, NULL, &rp2350_ignore_ops, s,
+                          "rp2350.xip-maintenance", 64 * MiB);
+    memory_region_add_subregion(sysmem, RP2350_XIP_MAINT, &s->xip_maint);
+    memory_region_init_ram(&s->xip_sram, NULL, "rp2350.xip-sram", 16 * KiB,
+                           &error_fatal);
+    memory_region_add_subregion(sysmem, RP2350_XIP_SRAM_BASE, &s->xip_sram);
+
+    /* Peripherals without a model: register storage, under the models */
+    memory_region_init_io(&s->apb, NULL, &rp2350_apb_ops, s, "rp2350.apb",
+                          0x10000000);
+    memory_region_add_subregion_overlap(sysmem, RP2350_APB_BASE, &s->apb, -10);
+    memory_region_init_io(&s->ahb, NULL, &rp2350_ahb_ops, s, "rp2350.ahb",
+                          0x0fff0000);
+    memory_region_add_subregion_overlap(sysmem, RP2350_AHB_BASE, &s->ahb, -10);
+    memory_region_init_io(&s->svc, NULL, &rp2350_svc_ops, s,
+                          "rp2350.rom-services", 0x100);
+    memory_region_add_subregion(sysmem, RP2350_SVC_BASE, &s->svc);
+    memory_region_init_io(&s->sio, NULL, &rp2350_sio_ops, s, "rp2350.sio",
+                          0x40000);
+    memory_region_add_subregion(sysmem, RP2350_SIO_BASE, &s->sio);
+
+    /* Core 0 */
+    object_initialize_child(OBJECT(machine), "proc0", &s->armv7m, TYPE_ARMV7M);
+    armv7m = DEVICE(&s->armv7m);
+    qdev_prop_set_string(armv7m, "cpu-type", ARM_CPU_TYPE_NAME("cortex-m33"));
+    qdev_prop_set_uint32(armv7m, "num-irq", RP2350_NUM_IRQS);
+    qdev_prop_set_uint32(armv7m, "init-svtor", RP2350_XIP_BASE);
+    qdev_prop_set_uint32(armv7m, "init-nsvtor", RP2350_XIP_BASE);
+    qdev_connect_clock_in(armv7m, "cpuclk", s->sysclk);
+    object_property_set_link(OBJECT(&s->armv7m), "memory", OBJECT(sysmem),
+                             &error_abort);
+    sysbus_realize(SYS_BUS_DEVICE(&s->armv7m), &error_fatal);
+
+    /* UARTs */
+    for (int i = 0; i < 2; i++) {
+        g_autofree char *name = g_strdup_printf("uart%d", i);
+        DeviceState *dev;
+
+        object_initialize_child(OBJECT(machine), name, &s->uart[i], TYPE_PL011);
+        dev = DEVICE(&s->uart[i]);
+        qdev_prop_set_chr(dev, "chardev", serial_hd(i));
+        qdev_connect_clock_in(dev, "clk", s->perclk);
+        sysbus_realize(SYS_BUS_DEVICE(dev), &error_fatal);
+        sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, uart_base[i]);
+        sysbus_mmio_map(SYS_BUS_DEVICE(dev), 1, uart_base[i] + 0x1000);
+        sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
+                           qdev_get_gpio_in(armv7m, uart_irq[i]));
+    }
+
+    /* Timers */
+    for (int t = 0; t < 2; t++) {
+        RP2350Timer *tm = &s->timer[t];
+        int irq0 = t ? RP2350_TIMER1_IRQ_0 : RP2350_TIMER0_IRQ_0;
+
+        for (int n = 0; n < 4; n++) {
+            alarm_cb[t][n].t = tm;
+            alarm_cb[t][n].n = n;
+            tm->alarm_timer[n] = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                              rp2350_timer_alarm_cb,
+                                              &alarm_cb[t][n]);
+            tm->irq[n] = qdev_get_gpio_in(armv7m, irq0 + n);
+        }
+        memory_region_init_io(&s->timer_mr[t], NULL, &rp2350_timer_ops, tm,
+                              t ? "rp2350.timer1" : "rp2350.timer0", 0x4000);
+        memory_region_add_subregion(sysmem,
+                                    t ? RP2350_TIMER1_BASE : RP2350_TIMER0_BASE,
+                                    &s->timer_mr[t]);
+    }
+
+    if (machine->kernel_filename) {
+        rp2350_load_image(s, machine->kernel_filename);
+    }
+    /* The image's vector table is at the start of flash, where SVTOR points. */
+    armv7m_load_kernel(s->armv7m.cpu, NULL, 0, 0);
+}
+
+static void raspi_pico2_class_init(ObjectClass *oc, const void *data)
+{
+    MachineClass *mc = MACHINE_CLASS(oc);
+
+    mc->desc = "Raspberry Pi Pico 2 / RP2350 (Cortex-M33), functional model";
+    mc->init = raspi_pico2_init;
+    mc->default_cpus = 1;
+    mc->min_cpus = 1;
+    mc->max_cpus = 1;
+    mc->ignore_memory_transaction_failures = false;
+}
+
+static const TypeInfo raspi_pico2_info = {
+    .name = TYPE_RASPI_PICO2_MACHINE,
+    .parent = TYPE_MACHINE,
+    .instance_size = sizeof(RaspiPico2MachineState),
+    .class_init = raspi_pico2_class_init,
+};
+
+static void raspi_pico2_register(void)
+{
+    type_register_static(&raspi_pico2_info);
+}
+type_init(raspi_pico2_register)

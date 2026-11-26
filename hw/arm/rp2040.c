@@ -252,9 +252,58 @@ static const struct {
     { "rp2040.i2c1",     0x40048000, 0x4000 },
     { "rp2040.adc",      0x4004c000, 0x4000 },
     { "rp2040.pwm",      0x40050000, 0x4000 },
-    { "rp2040.rtc",      0x4005c000, 0x4000 },
     { "rp2040.pio0",     0x50200000, 0x10000 },
     { "rp2040.pio1",     0x50300000, 0x10000 },
+};
+
+/*
+ * RTC, register storage only: CTRL.RTC_ACTIVE (bit 1) follows RTC_ENABLE
+ * (bit 0) and LOAD (bit 4) clears itself, which is what the SDK's rtc_init /
+ * rtc_set_datetime wait on (MicroPython's rp2 port calls them at boot). The
+ * time does not run. The atomic XOR/SET/CLR aliases (+0x1000/0x2000/0x3000)
+ * are honoured, as hw_set_bits uses them.
+ */
+#define RP2040_RTC_BASE   0x4005c000
+#define RP2040_RTC_CTRL   0x0c
+static uint32_t rp2040_rtc_regs[0x30 / 4];
+
+static uint64_t rp2040_rtc_read(void *opaque, hwaddr addr, unsigned size)
+{
+    hwaddr off = addr & 0xfff;
+    uint32_t v = off < sizeof(rp2040_rtc_regs) ? rp2040_rtc_regs[off / 4] : 0;
+
+    if (off == RP2040_RTC_CTRL) {
+        v = (v & ~2u) | ((v & 1u) << 1);
+    }
+    return v;
+}
+
+static void rp2040_rtc_write(void *opaque, hwaddr addr, uint64_t value,
+                             unsigned size)
+{
+    hwaddr off = addr & 0xfff;
+    uint32_t *r;
+
+    if (off >= sizeof(rp2040_rtc_regs)) {
+        return;
+    }
+    r = &rp2040_rtc_regs[off / 4];
+    switch (addr >> 12) {
+    case 1: *r ^= value; break;
+    case 2: *r |= value; break;
+    case 3: *r &= ~value; break;
+    default: *r = value; break;
+    }
+    if (off == RP2040_RTC_CTRL) {
+        *r &= ~0x10u;
+    }
+}
+
+static const MemoryRegionOps rp2040_rtc_ops = {
+    .read = rp2040_rtc_read,
+    .write = rp2040_rtc_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 4 },
 };
 
 typedef struct RP2040BootromFunction {
@@ -719,7 +768,13 @@ static const MemoryRegionOps rp2040_usbctrl_regs_ops = {
     .read = rp2040_usbctrl_regs_read,
     .write = rp2040_usbctrl_regs_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
+    /* Narrower accesses are valid on the APB bridge: TinyUSB clears the
+     * block with memset() (MicroPython's rp2 port), byte stores included. */
     .valid = {
+        .min_access_size = 1,
+        .max_access_size = 4,
+    },
+    .impl = {
         .min_access_size = 4,
         .max_access_size = 4,
     },
@@ -1862,6 +1917,13 @@ static void rp2040_soc_realize(DeviceState *dev, Error **errp)
                                 qdev_get_gpio_in_named(DEVICE(&s->dma),
                                                        "dreq",
                                                        RP2040_DREQ_XIP_STREAM));
+
+    {
+        MemoryRegion *rtc = g_new(MemoryRegion, 1);
+        memory_region_init_io(rtc, OBJECT(s), &rp2040_rtc_ops, s,
+                              "rp2040.rtc", 0x4000);
+        memory_region_add_subregion(get_system_memory(), RP2040_RTC_BASE, rtc);
+    }
 
     for (i = 0; i < ARRAY_SIZE(rp2040_unimplemented); i++) {
         create_unimplemented_device(rp2040_unimplemented[i].name,
