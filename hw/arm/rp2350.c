@@ -170,6 +170,7 @@ struct RaspiPico2MachineState {
 
     /* panel */
     char *panel_file;
+    bool psram_fitted;  /* -machine raspi-pico2,psram=on: 8 MiB on CS1 */
     uint8_t *panel_map;
     uint32_t panel_fb, panel_w, panel_h, panel_scale, panel_serial;
 
@@ -298,7 +299,7 @@ static uint8_t rp2350_qmi_answer(RaspiPico2MachineState *s, uint8_t tx)
         return 0;
     }
     if (csr & QMI_CSR_ASSERT_CS1N) {
-        return s->qmi_cmd == 0x9f && i < 8 ? psram_id[i] : 0;
+        return s->psram_fitted && s->qmi_cmd == 0x9f && i < 8 ? psram_id[i] : 0;
     }
     if (s->qmi_cmd == 0x9f && i < 4) {
         return flash_jedec[i];
@@ -1041,19 +1042,22 @@ static void raspi_pico2_init(MachineState *machine)
     memory_region_add_subregion(sysmem, RP2350_XIP_NOTRANSLATE,
                                 &s->flash_notranslate);
     /* PSRAM on chip select 1 (an APS6404L on the U9 footprint), cached and
-     * uncached windows */
-    memory_region_init_ram(&s->psram, NULL, "rp2350.psram", RP2350_PSRAM_SIZE,
+     * uncached windows; only with psram=on */
+    memory_region_init_ram(&s->psram, NULL, "rp2350.psram",
+                           s->psram_fitted ? RP2350_PSRAM_SIZE : 4 * KiB,
                            &error_fatal);
-    memory_region_add_subregion(sysmem, RP2350_PSRAM_BASE, &s->psram);
-    memory_region_init_alias(&s->psram_nocache, NULL, "rp2350.psram-nocache",
-                             &s->psram, 0, RP2350_PSRAM_SIZE);
-    memory_region_add_subregion(sysmem, RP2350_XIP_NOCACHE + 16 * MiB,
-                                &s->psram_nocache);
-    memory_region_init_alias(&s->psram_notranslate, NULL,
-                             "rp2350.psram-notranslate", &s->psram, 0,
-                             RP2350_PSRAM_SIZE);
-    memory_region_add_subregion(sysmem, RP2350_XIP_NOTRANSLATE + 16 * MiB,
-                                &s->psram_notranslate);
+    if (s->psram_fitted) {
+        memory_region_add_subregion(sysmem, RP2350_PSRAM_BASE, &s->psram);
+        memory_region_init_alias(&s->psram_nocache, NULL, "rp2350.psram-nocache",
+                                 &s->psram, 0, RP2350_PSRAM_SIZE);
+        memory_region_add_subregion(sysmem, RP2350_XIP_NOCACHE + 16 * MiB,
+                                    &s->psram_nocache);
+        memory_region_init_alias(&s->psram_notranslate, NULL,
+                                 "rp2350.psram-notranslate", &s->psram, 0,
+                                 RP2350_PSRAM_SIZE);
+        memory_region_add_subregion(sysmem, RP2350_XIP_NOTRANSLATE + 16 * MiB,
+                                    &s->psram_notranslate);
+    }
     memory_region_init_io(&s->xip_maint, NULL, &rp2350_ignore_ops, s,
                           "rp2350.xip-maintenance", 64 * MiB);
     memory_region_add_subregion(sysmem, RP2350_XIP_MAINT, &s->xip_maint);
@@ -1166,9 +1170,24 @@ static void raspi_pico2_set_panel_file(Object *obj, const char *value,
     s->panel_file = g_strdup(value);
 }
 
+static bool raspi_pico2_get_psram(Object *obj, Error **errp)
+{
+    return RASPI_PICO2_MACHINE(obj)->psram_fitted;
+}
+
+static void raspi_pico2_set_psram(Object *obj, bool value, Error **errp)
+{
+    RASPI_PICO2_MACHINE(obj)->psram_fitted = value;
+}
+
 static void raspi_pico2_class_init(ObjectClass *oc, const void *data)
 {
     MachineClass *mc = MACHINE_CLASS(oc);
+
+    object_class_property_add_bool(oc, "psram", raspi_pico2_get_psram,
+                                   raspi_pico2_set_psram);
+    object_class_property_set_description(oc, "psram",
+        "Fit an 8 MiB APS6404L PSRAM on QMI chip select 1 (default off)");
 
     object_class_property_add_str(oc, "panel-file", raspi_pico2_get_panel_file,
                                   raspi_pico2_set_panel_file);
