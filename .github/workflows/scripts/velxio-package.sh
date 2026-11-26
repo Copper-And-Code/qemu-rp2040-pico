@@ -3,8 +3,8 @@
 # with the commit it comes from.
 set -euo pipefail
 
-VERSION=${GITHUB_REF_NAME:-}
-case $VERSION in velxio-*) ;; *) VERSION=g$(git rev-parse --short=8 HEAD) ;; esac
+# A release is named after its tag; any other build after its commit.
+if [[ ${GITHUB_REF_TYPE:-} == tag ]]; then VERSION=$GITHUB_REF_NAME; else VERSION=g$(git rev-parse --short=8 HEAD); fi
 NAME=velxio-qemu-rp2350-$VERSION-linux-x86_64
 OUT=dist/$NAME
 rm -rf dist && mkdir -p "$OUT"

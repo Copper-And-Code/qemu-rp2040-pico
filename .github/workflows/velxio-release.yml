@@ -4,7 +4,7 @@
 #   workflow_dispatch   build, keep the archive as a run artifact
 #   push of velxio-*    build, and publish it as the release of that tag
 #
-# Built on Debian 11 (glibc 2.31) without QEMU's optional features (no GUI,
+# Built on Debian 11 (glibc 2.31; Python 3.12 from uv for the build only) without QEMU's optional features (no GUI,
 # no audio, no network back-ends: Velxio runs it with -nographic and the
 # serial port on stdio), so it needs little more than glib at run time. The
 # source of a release is this repository at its tag.
@@ -37,12 +37,17 @@ jobs:
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           apt-get install -y -q --no-install-recommends \
             build-essential ninja-build pkg-config python3 python3-venv \
-            libglib2.0-dev libfdt-dev zlib1g-dev binutils file
+            libglib2.0-dev libfdt-dev zlib1g-dev binutils file curl
+          # QEMU 11 wants Python >= 3.12, Debian 11 has 3.9: a standalone
+          # 3.12 for the build only (the binary does not use Python).
+          curl -LsSf https://astral.sh/uv/0.9.5/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh
+          uv python install 3.12
+          echo "QEMU_PYTHON=$(uv python find 3.12)" >> "$GITHUB_ENV"
 
       - name: Configure
         run: |
           mkdir build && cd build
-          ../configure --target-list=arm-softmmu --without-default-features \
+          ../configure --python="$QEMU_PYTHON" --target-list=arm-softmmu --without-default-features \
             --enable-fdt=system --disable-docs \
             --with-pkgversion="velxio $(git rev-parse --short=8 HEAD)" \
             || { cat meson-logs/meson-log.txt; false; }
