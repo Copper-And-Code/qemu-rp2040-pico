@@ -4,7 +4,8 @@
 #   workflow_dispatch   build, keep the archive as a run artifact
 #   push of velxio-*    build, and publish it as the release of that tag
 #
-# Built on Debian 11 (glibc 2.31; Python 3.12 from uv for the build only) without QEMU's optional features (no GUI,
+# Built on Debian 12 (glibc 2.36, the base of Velxio's image; QEMU 11 needs
+# GCC >= 10.4, Debian 11 has 10.2; Python 3.12 from uv for the build only) without QEMU's optional features (no GUI,
 # no audio, no network back-ends: Velxio runs it with -nographic and the
 # serial port on stdio), so it needs little more than glib at run time. The
 # source of a release is this repository at its tag.
@@ -21,12 +22,10 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-22.04
-    container: debian:11.11
+    container: debian:12
     steps:
-      - name: Debian archive repositories
+      - name: Git
         run: |
-          sed -i 's|deb.debian.org|archive.debian.org|g' /etc/apt/sources.list
-          echo 'Acquire::Check-Valid-Until "false";' > /etc/apt/apt.conf.d/99archive
           apt-get update -y -q -o Acquire::Retries=5
           apt-get install -y -q --no-install-recommends git ca-certificates
 
@@ -38,7 +37,7 @@ jobs:
           apt-get install -y -q --no-install-recommends \
             build-essential ninja-build pkg-config python3 python3-venv \
             libglib2.0-dev libfdt-dev zlib1g-dev binutils file curl
-          # QEMU 11 wants Python >= 3.12, Debian 11 has 3.9: a standalone
+          # QEMU 11 wants Python >= 3.12, Debian 12 has 3.11: a standalone
           # 3.12 for the build only (the binary does not use Python).
           curl -LsSf https://astral.sh/uv/0.9.5/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh
           uv python install 3.12
