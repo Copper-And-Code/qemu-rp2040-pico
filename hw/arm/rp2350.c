@@ -56,6 +56,8 @@
 #define RP2350_XIP_MAINT      0x18000000
 #define RP2350_XIP_NOTRANSLATE 0x1c000000
 #define RP2350_FLASH_SIZE     (16 * MiB)
+#define RP2350_PSRAM_BASE     0x11000000   /* QMI chip select 1 */
+#define RP2350_PSRAM_SIZE     (8 * MiB)
 #define RP2350_SRAM_BASE      0x20000000
 #define RP2350_SRAM_SIZE      0x82000
 #define RP2350_APB_BASE       0x40000000
@@ -94,6 +96,10 @@ static const uint8_t rp2350_rom_stub[24] = {
 #define RP2350_ROM_MAX_FUNCS     64
 #define RP2350_SVC_LOOKUP        0x7f
 #define RT_FLAG_DATA             0x0040
+/* ROM_DATA_FLASH_DEVINFO16_PTR: the lookup returns the address of a 32-bit
+ * pointer literal in ROM, which points at the devinfo halfword in BOOTRAM. */
+#define RP2350_ROM_DEVINFO_PTR   0x80
+#define RP2350_BOOTRAM_DEVINFO   0x400e03f0
 
 #define ROM_CODE(a, b) ((uint32_t)(a) | ((uint32_t)(b) << 8))
 
@@ -131,12 +137,19 @@ struct RaspiPico2MachineState {
 
     MemoryRegion rom, sram, flash, xip_sram;
     MemoryRegion flash_nocache, flash_notranslate, xip_maint;
+    MemoryRegion psram, psram_nocache, psram_notranslate;
     MemoryRegion apb, ahb, sio, svc;
     MemoryRegion timer_mr[2];
 
     uint8_t *flash_ptr;
     RP2350RegFile rf;
     RP2350Timer timer[2];
+
+    /* QMI direct mode: the bytes the guest clocks out, the answers queued */
+    uint8_t qmi_cmd;
+    uint32_t qmi_index;
+    uint8_t qmi_rx[64];
+    uint32_t qmi_rx_head, qmi_rx_count;
 
     /* SIO */
     uint32_t gpio_out, gpio_hi_out, gpio_oe, gpio_hi_oe;
@@ -222,12 +235,75 @@ static uint32_t rp2350_ready_bits(RaspiPico2MachineState *s, uint32_t a,
     return v;
 }
 
+/*
+ * QMI direct mode (XIP_QMI DIRECT_CSR/TX/RX at 0x400d0000/04/08): what
+ * flash_do_cmd_cs() clocks out, answered byte for byte. On chip select 1 a
+ * READ ID (0x9f) answers as an APS6404L 8 MiB PSRAM (KGD 0x5d, EID 0x26 in
+ * bytes 5 and 6), so the SDK finds the PSRAM; on chip select 0 the flash's
+ * JEDEC ID (0x9f: Winbond W25Q128) and unique ID (0x4b) answer.
+ */
+#define QMI_DIRECT_CSR     0x400d0000
+#define QMI_DIRECT_TX      0x400d0004
+#define QMI_DIRECT_RX      0x400d0008
+#define QMI_CSR_BUSY       (1u << 1)
+#define QMI_CSR_ASSERT_CS0N (1u << 2)
+#define QMI_CSR_ASSERT_CS1N (1u << 3)
+#define QMI_CSR_TXFULL     (1u << 10)
+#define QMI_CSR_TXEMPTY    (1u << 11)
+#define QMI_CSR_RXEMPTY    (1u << 16)
+#define QMI_CSR_RXFULL     (1u << 17)
+
+static uint8_t rp2350_qmi_answer(RaspiPico2MachineState *s, uint8_t tx)
+{
+    uint32_t csr = rf_get(&s->rf, QMI_DIRECT_CSR);
+    uint32_t i = s->qmi_index++;
+    static const uint8_t psram_id[8] = { 0, 0, 0, 0, 0x0d, 0x5d, 0x26, 0 };
+    static const uint8_t flash_jedec[4] = { 0, 0xef, 0x40, 0x18 };
+    static const uint8_t flash_uid[8] = { 0xe6, 0x63, 0x50, 0x02, 0x35, 0x0c, 0xaf, 0xee };
+
+    if (i == 0) {
+        s->qmi_cmd = tx;
+        return 0;
+    }
+    if (csr & QMI_CSR_ASSERT_CS1N) {
+        return s->qmi_cmd == 0x9f && i < 8 ? psram_id[i] : 0;
+    }
+    if (s->qmi_cmd == 0x9f && i < 4) {
+        return flash_jedec[i];
+    }
+    if (s->qmi_cmd == 0x4b && i >= 5 && i < 13) {
+        return flash_uid[i - 5];
+    }
+    return 0;
+}
+
 static uint64_t rp2350_rf_read(void *opaque, hwaddr off, unsigned size,
                                uint32_t base)
 {
     RaspiPico2MachineState *s = opaque;
     uint32_t a = (base + off) & ~0x3000u & ~3u;
     bool known;
+
+    if (a == QMI_DIRECT_CSR) {
+        uint32_t v = rf_get(&s->rf, a) & ~(QMI_CSR_BUSY | QMI_CSR_TXFULL |
+                                           QMI_CSR_RXEMPTY | QMI_CSR_RXFULL |
+                                           (7u << 18) | (7u << 12));
+        v |= QMI_CSR_TXEMPTY;
+        if (s->qmi_rx_count == 0) {
+            v |= QMI_CSR_RXEMPTY;
+        }
+        v |= MIN(s->qmi_rx_count, 7u) << 18;
+        return v >> ((off & 3) * 8);
+    }
+    if (a == QMI_DIRECT_RX) {
+        uint32_t v = 0;
+        if (s->qmi_rx_count) {
+            v = s->qmi_rx[s->qmi_rx_head];
+            s->qmi_rx_head = (s->qmi_rx_head + 1) % sizeof(s->qmi_rx);
+            s->qmi_rx_count--;
+        }
+        return v;
+    }
     uint32_t v = rp2350_ready_bits(s, a, rf_get(&s->rf, a), &known);
 
     if (s->dbg && !known) {
@@ -261,6 +337,26 @@ static void rp2350_rf_write(void *opaque, hwaddr off, uint64_t value,
             v = (old & ~mask) | (v & mask);
         }
         break;
+    }
+    if (a == QMI_DIRECT_CSR) {
+        uint32_t cs = QMI_CSR_ASSERT_CS0N | QMI_CSR_ASSERT_CS1N;
+        if ((v & cs) && !(old & cs)) {
+            /* a chip select goes down: a new command */
+            s->qmi_index = 0;
+            s->qmi_rx_head = s->qmi_rx_count = 0;
+        }
+    } else if (a == QMI_DIRECT_TX) {
+        if (s->qmi_rx_count < sizeof(s->qmi_rx)) {
+            uint32_t tail = (s->qmi_rx_head + s->qmi_rx_count) % sizeof(s->qmi_rx);
+            s->qmi_rx[tail] = rp2350_qmi_answer(s, value & 0xff);
+            if (s->dbg) {
+                fprintf(stderr, "RP2350DBG qmi csr=%08x tx[%u]=%02x rx=%02x\n",
+                        rf_get(&s->rf, QMI_DIRECT_CSR), s->qmi_index - 1,
+                        (unsigned)(value & 0xff), s->qmi_rx[tail]);
+            }
+            s->qmi_rx_count++;
+        }
+        return;
     }
     rf_set(&s->rf, a, v);
 }
@@ -525,8 +621,7 @@ static uint32_t rp2350_rom_lookup(RaspiPico2MachineState *s, uint32_t code,
                     rp2350_rom_name(code), flags);
         }
         if (code == ROM_CODE('F', 'D')) {
-            /* flash devinfo, a writable halfword: in BOOTRAM */
-            return 0x400e03f0;
+            return RP2350_ROM_DEVINFO_PTR;
         }
         return 0;
     }
@@ -647,6 +742,7 @@ static void rp2350_build_rom(uint8_t *rom)
     memcpy(rom + RP2350_ROM_LOOKUP_OFFSET, &lookup, sizeof(lookup));
     /* and at 0x18, where the RISC-V entry and older SDKs look */
     memcpy(rom + 0x18, &lookup, sizeof(lookup));
+    stl_le_p(rom + RP2350_ROM_DEVINFO_PTR, RP2350_BOOTRAM_DEVINFO);
     memcpy(rom + RP2350_ROM_LOOKUP_STUB, rp2350_rom_stub, sizeof(rp2350_rom_stub));
     rom[RP2350_ROM_LOOKUP_STUB + RP2350_ROM_STUB_IMM] = RP2350_SVC_LOOKUP;
     for (int i = 0; i < RP2350_ROM_MAX_FUNCS; i++) {
@@ -738,6 +834,20 @@ static void raspi_pico2_init(MachineState *machine)
                              RP2350_FLASH_SIZE);
     memory_region_add_subregion(sysmem, RP2350_XIP_NOTRANSLATE,
                                 &s->flash_notranslate);
+    /* PSRAM on chip select 1 (an APS6404L on the U9 footprint), cached and
+     * uncached windows */
+    memory_region_init_ram(&s->psram, NULL, "rp2350.psram", RP2350_PSRAM_SIZE,
+                           &error_fatal);
+    memory_region_add_subregion(sysmem, RP2350_PSRAM_BASE, &s->psram);
+    memory_region_init_alias(&s->psram_nocache, NULL, "rp2350.psram-nocache",
+                             &s->psram, 0, RP2350_PSRAM_SIZE);
+    memory_region_add_subregion(sysmem, RP2350_XIP_NOCACHE + 16 * MiB,
+                                &s->psram_nocache);
+    memory_region_init_alias(&s->psram_notranslate, NULL,
+                             "rp2350.psram-notranslate", &s->psram, 0,
+                             RP2350_PSRAM_SIZE);
+    memory_region_add_subregion(sysmem, RP2350_XIP_NOTRANSLATE + 16 * MiB,
+                                &s->psram_notranslate);
     memory_region_init_io(&s->xip_maint, NULL, &rp2350_ignore_ops, s,
                           "rp2350.xip-maintenance", 64 * MiB);
     memory_region_add_subregion(sysmem, RP2350_XIP_MAINT, &s->xip_maint);
