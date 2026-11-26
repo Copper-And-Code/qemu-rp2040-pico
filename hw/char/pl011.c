@@ -322,6 +322,9 @@ static uint32_t pl011_read_rxdata(PL011State *s)
     if (s->read_count == s->read_trigger - 1) {
         s->int_level &= ~INT_RX;
     }
+    if (s->rx_timeout && s->read_count == 0) {
+        s->int_level &= ~INT_RT;
+    }
     trace_pl011_read_fifo(s->read_count, fifo_depth);
     s->rsr = c >> 8;
     pl011_update(s);
@@ -541,6 +544,9 @@ static void pl011_write(void *opaque, hwaddr offset,
         break;
     case 17: /* UARTICR */
         s->int_level &= ~value;
+        if (s->rx_timeout && (value & (INT_RT | INT_RX)) && s->read_count > 0) {
+            s->int_level |= INT_RT;
+        }
         pl011_update(s);
         break;
     case 18: /* UARTDMACR */
@@ -741,6 +747,7 @@ static const VMStateDescription vmstate_pl011 = {
 static const Property pl011_properties[] = {
     DEFINE_PROP_CHR("chardev", PL011State, chr),
     DEFINE_PROP_BOOL("migrate-clk", PL011State, migrate_clk, true),
+    DEFINE_PROP_BOOL("rx-timeout", PL011State, rx_timeout, false),
 };
 
 static void pl011_init(Object *obj)

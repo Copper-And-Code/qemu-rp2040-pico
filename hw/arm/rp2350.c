@@ -1103,6 +1103,7 @@ static void raspi_pico2_init(MachineState *machine)
         object_initialize_child(OBJECT(machine), name, &s->uart[i], TYPE_PL011);
         dev = DEVICE(&s->uart[i]);
         qdev_prop_set_chr(dev, "chardev", serial_hd(i));
+        qdev_prop_set_bit(dev, "rx-timeout", true);
         qdev_connect_clock_in(dev, "clk", s->perclk);
         sysbus_realize(SYS_BUS_DEVICE(dev), &error_fatal);
         sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, uart_base[i]);

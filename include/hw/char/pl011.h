@@ -56,6 +56,15 @@ struct PL011State {
     bool migrate_clk;
     bool tx_connected;
     bool rx_connected;
+    /*
+     * The receive timeout (UARTRTINTR): on the hardware, characters left in
+     * the RX FIFO raise it 32 bit periods after the last one arrived, so a
+     * driver that clears the interrupts and reads one character per
+     * interrupt (MicroPython's rp2 REPL UART) still gets the rest. Modelled
+     * as immediate: an ICR write that clears RT/RX with data left raises RT
+     * again, an empty FIFO lowers it. Off by default.
+     */
+    bool rx_timeout;
     bool logged_disabled_uart;
     bool logged_disconnected_tx;
     const unsigned char *id;
