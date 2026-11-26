@@ -10,6 +10,7 @@
 
 #include "hw/i2c/designware_i2c.h"
 #include "migration/vmstate.h"
+#include "hw/core/qdev-properties.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "qemu/units.h"
@@ -401,7 +402,9 @@ static void dw_ic_data_cmd_reg_post_write(RegisterInfo *reg, uint64_t value)
     if (value & R_DW_IC_DATA_CMD_STOP_MASK) {
         s->regs[R_DW_IC_RAW_INTR_STAT] |= DW_IC_INTR_STOP_DET_MASK;
         s->regs[R_DW_IC_STATUS] &= ~R_DW_IC_STATUS_ACTIVITY_MASK;
-        s->regs[R_DW_IC_RAW_INTR_STAT] &= ~DW_IC_INTR_TX_EMPTY_MASK;
+        if (!s->tx_empty_after_stop) {
+            s->regs[R_DW_IC_RAW_INTR_STAT] &= ~DW_IC_INTR_TX_EMPTY_MASK;
+        }
         i2c_end_transfer(s->bus);
         dw_i2c_update_irq(s);
     }
@@ -719,10 +722,17 @@ static void designware_i2c_finalize(Object *obj)
     fifo8_destroy(&s->rx_fifo);
 }
 
+static const Property designware_i2c_properties[] = {
+    DEFINE_PROP_BOOL("tx-empty-after-stop", DesignWareI2CState,
+                     tx_empty_after_stop, false),
+};
+
 static void designware_i2c_class_init(ObjectClass *klass, const void *data)
 {
     ResettableClass *rc = RESETTABLE_CLASS(klass);
     DeviceClass *dc = DEVICE_CLASS(klass);
+
+    device_class_set_props(dc, designware_i2c_properties);
 
     dc->desc = "Designware I2C";
     dc->vmsd = &vmstate_designware_i2c;

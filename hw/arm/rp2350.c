@@ -35,6 +35,8 @@
 #include "hw/arm/boot.h"
 #include "hw/arm/armv7m.h"
 #include "hw/char/pl011.h"
+#include "hw/i2c/i2c.h"
+#include "hw/i2c/designware_i2c.h"
 #include "hw/core/boards.h"
 #include "hw/core/clock.h"
 #include "hw/core/qdev-clock.h"
@@ -47,6 +49,7 @@
 #include "target/arm/cpu.h"
 #include "target/arm/cpu-qom.h"
 #include "qom/object.h"
+#include <sys/mman.h>
 
 #define RP2350_ROM_BASE       0x00000000
 #define RP2350_ROM_SIZE       (32 * KiB)
@@ -68,12 +71,35 @@
 #define RP2350_TIMER1_BASE    0x400b8000
 #define RP2350_SIO_BASE       0xd0000000
 #define RP2350_SVC_BASE       0x5ffe0000
+#define RP2350_PANEL_BASE     0x5ffd0000
+
+/*
+ * The panel the VELXIO firmware shows its framebuffer on (modules/rgbpanel of
+ * copper-and-code-mcu-boards, in place of the PIO + DMA scan-out), and the
+ * file the host reads it from (-machine raspi-pico2,panel-file=PATH, a shared
+ * mapping, e.g. in /dev/shm). File layout, little-endian 32-bit words:
+ *   0 magic 'VXFB'   4 version (1)   8 frame serial (bumped after the pixels)
+ *  12 width  16 height  20 scale (1, or 2: each pixel shown 2x2)
+ *  24 format (0: RGB565)  28 backlight (%)
+ *  32 touch serial  36 touch x  40 touch y  44 touch pressed   (host -> guest,
+ *     in panel coordinates, 0-479)
+ *  64 pixels: width * height * 2 bytes
+ */
+#define PANEL_FILE_HEADER     64
+#define PANEL_FILE_SIZE       (PANEL_FILE_HEADER + 480 * 480 * 2)
+#define PANEL_MAGIC           0x42465856   /* 'VXFB' */
+#define PANEL_REG_MAGIC       0x4e505856   /* 'VXPN' */
 
 #define RP2350_NUM_IRQS       52
 #define RP2350_TIMER0_IRQ_0   0
 #define RP2350_TIMER1_IRQ_0   4
 #define RP2350_UART0_IRQ      33
 #define RP2350_UART1_IRQ      34
+#define RP2350_I2C0_BASE      0x40090000
+#define RP2350_I2C1_BASE      0x40098000
+#define RP2350_I2C0_IRQ       36
+#define RP2350_I2C1_IRQ       37
+#define RP2350_GT911_ADDR     0x5d
 
 #define RP2350_SYS_HZ         150000000
 
@@ -140,6 +166,12 @@ struct RaspiPico2MachineState {
     MemoryRegion psram, psram_nocache, psram_notranslate;
     MemoryRegion apb, ahb, sio, svc;
     MemoryRegion timer_mr[2];
+    MemoryRegion panel;
+
+    /* panel */
+    char *panel_file;
+    uint8_t *panel_map;
+    uint32_t panel_fb, panel_w, panel_h, panel_scale, panel_serial;
 
     uint8_t *flash_ptr;
     RP2350RegFile rf;
@@ -599,6 +631,180 @@ static const MemoryRegionOps rp2350_sio_ops = {
     .impl = { .min_access_size = 4, .max_access_size = 4 },
 };
 
+/* ---- Panel ------------------------------------------------------------- */
+
+static void rp2350_panel_show(RaspiPico2MachineState *s)
+{
+    uint32_t bytes = s->panel_w * s->panel_h * 2;
+
+    if (!s->panel_map || bytes == 0 ||
+        bytes > PANEL_FILE_SIZE - PANEL_FILE_HEADER) {
+        return;
+    }
+    address_space_read(&address_space_memory, s->panel_fb,
+                       MEMTXATTRS_UNSPECIFIED,
+                       s->panel_map + PANEL_FILE_HEADER, bytes);
+    stl_le_p(s->panel_map + 12, s->panel_w);
+    stl_le_p(s->panel_map + 16, s->panel_h);
+    stl_le_p(s->panel_map + 20, s->panel_scale ? s->panel_scale : 1);
+    stl_le_p(s->panel_map + 24, 0);
+    smp_wmb();
+    stl_le_p(s->panel_map + 8, ++s->panel_serial);
+}
+
+static uint64_t rp2350_panel_read(void *opaque, hwaddr off, unsigned size)
+{
+    RaspiPico2MachineState *s = opaque;
+
+    switch (off) {
+    case 0x00: return PANEL_REG_MAGIC;
+    case 0x04: return s->panel_fb;
+    case 0x08: return s->panel_w;
+    case 0x0c: return s->panel_h;
+    case 0x10: return s->panel_scale;
+    case 0x18:                              /* FRAMES: 60 Hz */
+        return qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 16666667;
+    default: return 0;
+    }
+}
+
+static void rp2350_panel_write(void *opaque, hwaddr off, uint64_t value,
+                               unsigned size)
+{
+    RaspiPico2MachineState *s = opaque;
+
+    switch (off) {
+    case 0x04: s->panel_fb = value; break;
+    case 0x08: s->panel_w = MIN(value, 480u); break;
+    case 0x0c: s->panel_h = MIN(value, 480u); break;
+    case 0x10: s->panel_scale = value; break;
+    case 0x14: rp2350_panel_show(s); break;
+    case 0x1c:
+        if (s->panel_map) {
+            stl_le_p(s->panel_map + 28, value);
+        }
+        break;
+    }
+}
+
+static const MemoryRegionOps rp2350_panel_ops = {
+    .read = rp2350_panel_read,
+    .write = rp2350_panel_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 4 },
+};
+
+static void rp2350_panel_map_file(RaspiPico2MachineState *s)
+{
+    int fd;
+
+    if (!s->panel_file || !*s->panel_file) {
+        return;
+    }
+    fd = open(s->panel_file, O_RDWR | O_CREAT, 0600);
+    if (fd < 0 || ftruncate(fd, PANEL_FILE_SIZE) < 0) {
+        error_report("raspi-pico2: panel-file %s: %s", s->panel_file,
+                     strerror(errno));
+        exit(1);
+    }
+    s->panel_map = mmap(NULL, PANEL_FILE_SIZE, PROT_READ | PROT_WRITE,
+                        MAP_SHARED, fd, 0);
+    close(fd);
+    if (s->panel_map == MAP_FAILED) {
+        error_report("raspi-pico2: cannot map %s", s->panel_file);
+        exit(1);
+    }
+    memset(s->panel_map, 0, PANEL_FILE_HEADER);
+    stl_le_p(s->panel_map + 0, PANEL_MAGIC);
+    stl_le_p(s->panel_map + 4, 1);
+}
+
+/* ---- GT911 touch controller (I2C1, 0x5d) -------------------------------- */
+
+/*
+ * The board's capacitive touch: a 16-bit register pointer, then reads that
+ * auto-increment. Product ID "911", the status register (0x80, buffer ready,
+ * with the number of points) and point 1, from the touch the host writes in
+ * the panel file (raspi-pico2's panel-file, words 9-11: x, y, pressed).
+ */
+#define TYPE_RP2350_GT911 "rp2350-gt911"
+OBJECT_DECLARE_SIMPLE_TYPE(RP2350Gt911State, RP2350_GT911)
+
+struct RP2350Gt911State {
+    I2CSlave parent_obj;
+    uint16_t ptr;
+    int ptr_bytes;
+    uint8_t **panel_map;
+};
+
+static uint8_t rp2350_gt911_reg(RP2350Gt911State *g, uint16_t reg)
+{
+    uint8_t *map = g->panel_map ? *g->panel_map : NULL;
+    uint32_t x = map ? ldl_le_p(map + 36) : 0;
+    uint32_t y = map ? ldl_le_p(map + 40) : 0;
+    bool pressed = map && ldl_le_p(map + 44);
+
+    switch (reg) {
+    case 0x8140: return '9';
+    case 0x8141: return '1';
+    case 0x8142: return '1';
+    case 0x8143: return 0;
+    case 0x814e: return 0x80 | (pressed ? 1 : 0);
+    case 0x8150: return x & 0xff;
+    case 0x8151: return x >> 8;
+    case 0x8152: return y & 0xff;
+    case 0x8153: return y >> 8;
+    case 0x8154: return pressed ? 30 : 0;
+    default: return 0;
+    }
+}
+
+static int rp2350_gt911_event(I2CSlave *i2c, enum i2c_event event)
+{
+    RP2350Gt911State *g = RP2350_GT911(i2c);
+
+    if (event == I2C_START_SEND) {
+        g->ptr_bytes = 0;
+    }
+    return 0;
+}
+
+static int rp2350_gt911_send(I2CSlave *i2c, uint8_t data)
+{
+    RP2350Gt911State *g = RP2350_GT911(i2c);
+
+    if (g->ptr_bytes < 2) {
+        g->ptr = g->ptr_bytes ? (g->ptr & 0xff00) | data : data << 8;
+        g->ptr_bytes++;
+    } else {
+        g->ptr++;           /* register writes (status clear, command): kept nowhere */
+    }
+    return 0;
+}
+
+static uint8_t rp2350_gt911_recv(I2CSlave *i2c)
+{
+    RP2350Gt911State *g = RP2350_GT911(i2c);
+
+    return rp2350_gt911_reg(g, g->ptr++);
+}
+
+static void rp2350_gt911_class_init(ObjectClass *oc, const void *data)
+{
+    I2CSlaveClass *k = I2C_SLAVE_CLASS(oc);
+
+    k->event = rp2350_gt911_event;
+    k->send = rp2350_gt911_send;
+    k->recv = rp2350_gt911_recv;
+}
+
+static const TypeInfo rp2350_gt911_info = {
+    .name = TYPE_RP2350_GT911,
+    .parent = TYPE_I2C_SLAVE,
+    .instance_size = sizeof(RP2350Gt911State),
+    .class_init = rp2350_gt911_class_init,
+};
+
 /* ---- ROM services ------------------------------------------------------ */
 
 static const char *rp2350_rom_name(uint32_t code)
@@ -865,6 +1071,10 @@ static void raspi_pico2_init(MachineState *machine)
     memory_region_init_io(&s->svc, NULL, &rp2350_svc_ops, s,
                           "rp2350.rom-services", 0x100);
     memory_region_add_subregion(sysmem, RP2350_SVC_BASE, &s->svc);
+    rp2350_panel_map_file(s);
+    memory_region_init_io(&s->panel, NULL, &rp2350_panel_ops, s,
+                          "rp2350.velxio-panel", 0x100);
+    memory_region_add_subregion(sysmem, RP2350_PANEL_BASE, &s->panel);
     memory_region_init_io(&s->sio, NULL, &rp2350_sio_ops, s, "rp2350.sio",
                           0x40000);
     memory_region_add_subregion(sysmem, RP2350_SIO_BASE, &s->sio);
@@ -897,6 +1107,24 @@ static void raspi_pico2_init(MachineState *machine)
                            qdev_get_gpio_in(armv7m, uart_irq[i]));
     }
 
+    /* I2C0, I2C1 (DesignWare); the GT911 on I2C1 */
+    for (int i = 0; i < 2; i++) {
+        DeviceState *dev = qdev_new(TYPE_DESIGNWARE_I2C);
+        qdev_prop_set_bit(dev, "tx-empty-after-stop", true);
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+        sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0,
+                        i ? RP2350_I2C1_BASE : RP2350_I2C0_BASE);
+        sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
+                           qdev_get_gpio_in(armv7m,
+                                            i ? RP2350_I2C1_IRQ : RP2350_I2C0_IRQ));
+        if (i == 1) {
+            I2CSlave *gt = i2c_slave_create_simple(DESIGNWARE_I2C(dev)->bus,
+                                                   TYPE_RP2350_GT911,
+                                                   RP2350_GT911_ADDR);
+            RP2350_GT911(gt)->panel_map = &s->panel_map;
+        }
+    }
+
     /* Timers */
     for (int t = 0; t < 2; t++) {
         RP2350Timer *tm = &s->timer[t];
@@ -924,9 +1152,28 @@ static void raspi_pico2_init(MachineState *machine)
     armv7m_load_kernel(s->armv7m.cpu, NULL, 0, 0);
 }
 
+static char *raspi_pico2_get_panel_file(Object *obj, Error **errp)
+{
+    return g_strdup(RASPI_PICO2_MACHINE(obj)->panel_file ?: "");
+}
+
+static void raspi_pico2_set_panel_file(Object *obj, const char *value,
+                                       Error **errp)
+{
+    RaspiPico2MachineState *s = RASPI_PICO2_MACHINE(obj);
+
+    g_free(s->panel_file);
+    s->panel_file = g_strdup(value);
+}
+
 static void raspi_pico2_class_init(ObjectClass *oc, const void *data)
 {
     MachineClass *mc = MACHINE_CLASS(oc);
+
+    object_class_property_add_str(oc, "panel-file", raspi_pico2_get_panel_file,
+                                  raspi_pico2_set_panel_file);
+    object_class_property_set_description(oc, "panel-file",
+        "Shared file the panel's frames go to and the touch comes from");
 
     mc->desc = "Raspberry Pi Pico 2 / RP2350 (Cortex-M33), functional model";
     mc->init = raspi_pico2_init;
@@ -945,6 +1192,7 @@ static const TypeInfo raspi_pico2_info = {
 
 static void raspi_pico2_register(void)
 {
+    type_register_static(&rp2350_gt911_info);
     type_register_static(&raspi_pico2_info);
 }
 type_init(raspi_pico2_register)

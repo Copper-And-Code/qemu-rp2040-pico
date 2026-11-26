@@ -51,6 +51,13 @@ struct DesignWareI2CState {
     Fifo8    rx_fifo;
 
     DesignWareI2CStatus status;
+    /*
+     * TX_EMPTY is a level on the hardware (the TX FIFO at or below its
+     * threshold), so it stays set after a STOP. Off by default, as this model
+     * has always cleared it there; the RP2350 sets it: the Pico SDK waits for
+     * TX_EMPTY after each byte, the last one included.
+     */
+    bool tx_empty_after_stop;
 };
 
 #endif /* DESIGNWARE_I2C_H */

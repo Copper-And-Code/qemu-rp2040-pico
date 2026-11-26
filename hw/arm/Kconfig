@@ -357,6 +357,7 @@ config RASPI_PICO
     default y
     depends on TCG && ARM
     select RP2040
+    select DESIGNWARE_I2C
 
 config RP2040
     bool
