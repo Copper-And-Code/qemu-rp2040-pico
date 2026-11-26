@@ -1,0 +1,83 @@
+# Velxio's RP2350 emulator: qemu-system-arm with the raspi-pico2 machine, for
+# Linux x86_64.
+#
+#   workflow_dispatch   build, keep the archive as a run artifact
+#   push of velxio-*    build, and publish it as the release of that tag
+#
+# Built on Debian 11 (glibc 2.31) without QEMU's optional features (no GUI,
+# no audio, no network back-ends: Velxio runs it with -nographic and the
+# serial port on stdio), so it needs little more than glib at run time. The
+# source of a release is this repository at its tag.
+name: velxio-release
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['velxio-*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    container: debian:11.11
+    steps:
+      - name: Debian archive repositories
+        run: |
+          sed -i 's|deb.debian.org|archive.debian.org|g' /etc/apt/sources.list
+          echo 'Acquire::Check-Valid-Until "false";' > /etc/apt/apt.conf.d/99archive
+          apt-get update -y -q -o Acquire::Retries=5
+          apt-get install -y -q --no-install-recommends git ca-certificates
+
+      - uses: actions/checkout@v4
+
+      - name: Prerequisites
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          apt-get install -y -q --no-install-recommends \
+            build-essential ninja-build pkg-config python3 python3-venv \
+            libglib2.0-dev libfdt-dev zlib1g-dev binutils file
+
+      - name: Configure
+        run: |
+          mkdir build && cd build
+          ../configure --target-list=arm-softmmu --without-default-features \
+            --enable-fdt=system --disable-docs \
+            --with-pkgversion="velxio $(git rev-parse --short=8 HEAD)" \
+            || { cat meson-logs/meson-log.txt; false; }
+
+      - name: Build
+        run: ninja -C build qemu-system-arm
+
+      - name: Smoke test
+        run: |
+          ./build/qemu-system-arm -M help | grep raspi-pico2
+          ./build/qemu-system-arm --version
+
+      - name: Package
+        run: ./.github/workflows/scripts/velxio-package.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: velxio-qemu-rp2350
+          path: dist/
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/velxio-')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: velxio-qemu-rp2350
+          path: dist
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" \
+            --notes "Velxio's qemu-system-arm with the raspi-pico2 (RP2350) machine for Linux x86_64, built from this repository at $GITHUB_REF_NAME ($GITHUB_SHA). Unpack into Velxio's prebuilt/qemu/. GPL-2.0: the source is this tag."
