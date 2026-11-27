@@ -84,9 +84,34 @@
  *  32 touch serial  36 touch x  40 touch y  44 touch pressed   (host -> guest,
  *     in panel coordinates, 0-479)
  *  64 pixels: width * height * 2 bytes
+ * then, from version 2, the GPIO block at GPIO_FILE_OFFSET (see below).
  */
 #define PANEL_FILE_HEADER     64
-#define PANEL_FILE_SIZE       (PANEL_FILE_HEADER + 480 * 480 * 2)
+#define GPIO_FILE_OFFSET      (PANEL_FILE_HEADER + 480 * 480 * 2)
+#define GPIO_FILE_SIZE        256
+#define PANEL_FILE_SIZE       (GPIO_FILE_OFFSET + GPIO_FILE_SIZE)
+
+/*
+ * The GPIO block of the panel file: the pads as the host sees them, and the
+ * levels the host drives (a circuit on the canvas). Little-endian words:
+ *   0 magic 'VXIO'   4 serial (bumped after any change of the words below)
+ *   8 out, GPIO0-31  12 out, GPIO32-47    the level on each pad the guest drives
+ *  16 oe,  GPIO0-31  20 oe,  GPIO32-47    pads the guest drives (SIO output,
+ *                                         or a PWM channel)
+ *  24 in,  GPIO0-31  28 in,  GPIO32-47    host -> guest: levels on the pads
+ *  32 mask, GPIO0-31 36 mask, GPIO32-47   host -> guest: the pads it drives
+ *  64 duty[48]: per pad, 0..65536 the share of time it is high when a PWM
+ *     channel drives it, 0xffffffff when it is not a PWM pad
+ * A pad the guest drives reads back its own level; one the host drives reads
+ * the host's; any other reads 0, as before the block existed.
+ */
+#define GPIO_MAGIC            0x4f495856   /* 'VXIO' */
+#define RP2350_NUM_GPIO       48
+#define RP2350_IO_BANK0_BASE  0x40028000
+#define RP2350_PWM_BASE       0x400a8000
+#define RP2350_PWM_SLICES     12
+#define GPIO_FUNC_PWM         4
+#define GPIO_FUNC_SIO         5
 #define PANEL_MAGIC           0x42465856   /* 'VXFB' */
 #define PANEL_REG_MAGIC       0x4e505856   /* 'VXPN' */
 
@@ -186,6 +211,7 @@ struct RaspiPico2MachineState {
 
     /* SIO */
     uint32_t gpio_out, gpio_hi_out, gpio_oe, gpio_hi_oe;
+    uint32_t gpio_serial;
     GHashTable *sio_regs;
 
     /* ROM services */
@@ -351,6 +377,8 @@ static uint64_t rp2350_rf_read(void *opaque, hwaddr off, unsigned size,
     return v >> ((off & 3) * 8);
 }
 
+static void rp2350_gpio_publish(RaspiPico2MachineState *s);
+
 static void rp2350_rf_write(void *opaque, hwaddr off, uint64_t value,
                             unsigned size, uint32_t base)
 {
@@ -392,6 +420,10 @@ static void rp2350_rf_write(void *opaque, hwaddr off, uint64_t value,
         return;
     }
     rf_set(&s->rf, a, v);
+    if ((a >= RP2350_IO_BANK0_BASE && a < RP2350_IO_BANK0_BASE + 8 * RP2350_NUM_GPIO + 8) ||
+        (a >= RP2350_PWM_BASE && a < RP2350_PWM_BASE + 0x14 * RP2350_PWM_SLICES)) {
+        rp2350_gpio_publish(s);
+    }
 }
 
 static uint64_t rp2350_apb_read(void *opaque, hwaddr off, unsigned size)
@@ -565,6 +597,128 @@ static const MemoryRegionOps rp2350_timer_ops = {
     .valid = { .min_access_size = 4, .max_access_size = 4 },
 };
 
+/* ---- GPIO pads, as the host sees them ------------------------------------ */
+
+static uint32_t rp2350_gpio_funcsel(RaspiPico2MachineState *s, int n)
+{
+    return rf_get(&s->rf, RP2350_IO_BANK0_BASE + 4 + 8 * n) & 0x1f;
+}
+
+/* The share of time PWM drives pad n high, 0..65536 (RP2350 datasheet,
+ * 12.5: GPIO0-31 on slices 0-7, two pads per slice and wrapping at 16;
+ * GPIO32-47 on slices 8-11; even pads channel A, odd ones B). */
+static uint32_t rp2350_pwm_duty(RaspiPico2MachineState *s, int n)
+{
+    int slice = n < 32 ? (n >> 1) & 7 : 8 + ((n - 32) >> 1);
+    uint32_t base = RP2350_PWM_BASE + 0x14 * slice;
+    uint32_t csr = rf_get(&s->rf, base + 0x00);
+    uint32_t cc = rf_get(&s->rf, base + 0x0c);
+    uint32_t top = rf_get(&s->rf, base + 0x10) & 0xffff;
+    uint32_t level = n & 1 ? cc >> 16 : cc & 0xffff;
+    bool inv = csr & (n & 1 ? 1u << 3 : 1u << 2);
+    uint64_t duty;
+
+    if (!(csr & 1)) {                    /* slice off: the output holds low */
+        duty = 0;
+    } else {
+        duty = MIN((uint64_t)level * 65536 / ((uint64_t)top + 1), 65536);
+    }
+    return inv ? 65536 - (uint32_t)duty : (uint32_t)duty;
+}
+
+/* GPIO_IN (hi = GPIO32-47): a pad the guest drives reads its own level, a
+ * pad the host drives the host's, any other 0. */
+static uint32_t rp2350_gpio_in(RaspiPico2MachineState *s, int hi)
+{
+    uint32_t out = hi ? s->gpio_hi_out : s->gpio_out;
+    uint32_t oe = hi ? s->gpio_hi_oe : s->gpio_oe;
+    uint32_t v = out & oe;
+
+    if (s->panel_map) {
+        uint8_t *g = s->panel_map + GPIO_FILE_OFFSET;
+        uint32_t in = ldl_le_p(g + (hi ? 28 : 24));
+        uint32_t mask = ldl_le_p(g + (hi ? 36 : 32));
+        v |= in & mask & ~oe;
+    }
+    return v;
+}
+
+static void rp2350_sio_gpio_write(RaspiPico2MachineState *s, hwaddr off,
+                                  uint32_t v)
+{
+    switch (off) {
+    case 0x010: s->gpio_out = v; break;
+    case 0x014: s->gpio_hi_out = v; break;
+    case 0x018: s->gpio_out |= v; break;
+    case 0x01c: s->gpio_hi_out |= v; break;
+    case 0x020: s->gpio_out &= ~v; break;
+    case 0x024: s->gpio_hi_out &= ~v; break;
+    case 0x028: s->gpio_out ^= v; break;
+    case 0x02c: s->gpio_hi_out ^= v; break;
+    case 0x030: s->gpio_oe = v; break;
+    case 0x034: s->gpio_hi_oe = v; break;
+    case 0x038: s->gpio_oe |= v; break;
+    case 0x03c: s->gpio_hi_oe |= v; break;
+    case 0x040: s->gpio_oe &= ~v; break;
+    case 0x044: s->gpio_hi_oe &= ~v; break;
+    case 0x048: s->gpio_oe ^= v; break;
+    case 0x04c: s->gpio_hi_oe ^= v; break;
+    }
+}
+
+/* Write the pads into the GPIO block; bump its serial when they changed. */
+static void rp2350_gpio_publish(RaspiPico2MachineState *s)
+{
+    uint32_t out[2] = { 0, 0 }, oe[2] = { 0, 0 }, duty[RP2350_NUM_GPIO];
+    uint8_t *g;
+    bool changed = false;
+
+    if (!s->panel_map) {
+        return;
+    }
+    g = s->panel_map + GPIO_FILE_OFFSET;
+    for (int n = 0; n < RP2350_NUM_GPIO; n++) {
+        uint32_t f = rp2350_gpio_funcsel(s, n), bit = 1u << (n & 31);
+        int w = n >> 5;
+
+        duty[n] = 0xffffffff;
+        if (f == GPIO_FUNC_PWM) {
+            duty[n] = rp2350_pwm_duty(s, n);
+            oe[w] |= bit;
+            if (duty[n] >= 32768) {
+                out[w] |= bit;
+            }
+        } else {
+            uint32_t sio_oe = w ? s->gpio_hi_oe : s->gpio_oe;
+            uint32_t sio_out = w ? s->gpio_hi_out : s->gpio_out;
+            /* FUNCSEL resets to NULL (31); MicroPython selects SIO for a
+             * Pin, but count an SIO output with any function but PWM as
+             * driven, as the model never gated SIO on FUNCSEL. */
+            if (sio_oe & bit) {
+                oe[w] |= bit;
+                out[w] |= sio_out & bit;
+            }
+        }
+    }
+    for (int w = 0; w < 2; w++) {
+        if (ldl_le_p(g + 8 + 4 * w) != out[w] || ldl_le_p(g + 16 + 4 * w) != oe[w]) {
+            stl_le_p(g + 8 + 4 * w, out[w]);
+            stl_le_p(g + 16 + 4 * w, oe[w]);
+            changed = true;
+        }
+    }
+    for (int n = 0; n < RP2350_NUM_GPIO; n++) {
+        if (ldl_le_p(g + 64 + 4 * n) != duty[n]) {
+            stl_le_p(g + 64 + 4 * n, duty[n]);
+            changed = true;
+        }
+    }
+    if (changed) {
+        smp_wmb();
+        stl_le_p(g + 4, ++s->gpio_serial);
+    }
+}
+
 /* ---- SIO --------------------------------------------------------------- */
 
 static uint64_t rp2350_sio_read(void *opaque, hwaddr off, unsigned size)
@@ -574,8 +728,8 @@ static uint64_t rp2350_sio_read(void *opaque, hwaddr off, unsigned size)
     off &= 0x1ffff;
     switch (off) {
     case 0x000: return 0;                                /* CPUID: core 0 */
-    case 0x004: return s->gpio_out & s->gpio_oe;         /* GPIO_IN */
-    case 0x008: return s->gpio_hi_out & s->gpio_hi_oe & 0xffff;
+    case 0x004: return rp2350_gpio_in(s, 0);             /* GPIO_IN */
+    case 0x008: return rp2350_gpio_in(s, 1) & 0xffff;
     case 0x010: return s->gpio_out;
     case 0x014: return s->gpio_hi_out;
     case 0x030: return s->gpio_oe;
@@ -598,23 +752,10 @@ static void rp2350_sio_write(void *opaque, hwaddr off, uint64_t value,
     uint32_t v = value;
 
     off &= 0x1ffff;
-    switch (off) {
-    case 0x010: s->gpio_out = v; return;
-    case 0x014: s->gpio_hi_out = v; return;
-    case 0x018: s->gpio_out |= v; return;
-    case 0x01c: s->gpio_hi_out |= v; return;
-    case 0x020: s->gpio_out &= ~v; return;
-    case 0x024: s->gpio_hi_out &= ~v; return;
-    case 0x028: s->gpio_out ^= v; return;
-    case 0x02c: s->gpio_hi_out ^= v; return;
-    case 0x030: s->gpio_oe = v; return;
-    case 0x034: s->gpio_hi_oe = v; return;
-    case 0x038: s->gpio_oe |= v; return;
-    case 0x03c: s->gpio_hi_oe |= v; return;
-    case 0x040: s->gpio_oe &= ~v; return;
-    case 0x044: s->gpio_hi_oe &= ~v; return;
-    case 0x048: s->gpio_oe ^= v; return;
-    case 0x04c: s->gpio_hi_oe ^= v; return;
+    if (off >= 0x010 && off <= 0x04c) {
+        rp2350_sio_gpio_write(s, off, v);
+        rp2350_gpio_publish(s);
+        return;
     }
     if (off >= 0x100 && off < 0x180) {
         return;                                          /* spinlock release */
@@ -717,7 +858,10 @@ static void rp2350_panel_map_file(RaspiPico2MachineState *s)
     }
     memset(s->panel_map, 0, PANEL_FILE_HEADER);
     stl_le_p(s->panel_map + 0, PANEL_MAGIC);
-    stl_le_p(s->panel_map + 4, 1);
+    stl_le_p(s->panel_map + 4, 2);
+    memset(s->panel_map + GPIO_FILE_OFFSET, 0, GPIO_FILE_SIZE);
+    stl_le_p(s->panel_map + GPIO_FILE_OFFSET, GPIO_MAGIC);
+    rp2350_gpio_publish(s);
 }
 
 /* ---- GT911 touch controller (I2C1, 0x5d) -------------------------------- */
