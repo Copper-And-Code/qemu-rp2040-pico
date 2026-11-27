@@ -11,7 +11,8 @@
  *  - 520 KiB SRAM, 16 MiB XIP flash with its uncached aliases, loaded from
  *    -kernel (UF2 or raw image);
  *  - UART0/1 (PL011), TIMER0/1 (alarms and interrupts), SIO (GPIO, FIFO,
- *    spinlocks), the watchdog (a reset by TRIGGER or by its counter);
+ *    spinlocks), the watchdog (a reset by TRIGGER or by its counter), the
+ *    pads' pulls and IO_BANK0's interrupts for core 0 (Pin.irq);
  *  - every other APB/AHB peripheral as register storage honouring the
  *    atomic XOR/SET/CLR aliases, with the ready/done bits the SDK waits on
  *    (resets, oscillators, PLLs, clock muxes).
@@ -85,12 +86,16 @@
  *  32 touch serial  36 touch x  40 touch y  44 touch pressed   (host -> guest,
  *     in panel coordinates, 0-479)
  *  64 pixels: width * height * 2 bytes
- * then, from version 2, the GPIO block at GPIO_FILE_OFFSET (see below).
+ * then, from version 2, the GPIO block at GPIO_FILE_OFFSET, and from version
+ * 3 the edge log after it (see below).
  */
 #define PANEL_FILE_HEADER     64
 #define GPIO_FILE_OFFSET      (PANEL_FILE_HEADER + 480 * 480 * 2)
 #define GPIO_FILE_SIZE        256
-#define PANEL_FILE_SIZE       (GPIO_FILE_OFFSET + GPIO_FILE_SIZE)
+#define EDGE_FILE_OFFSET      (GPIO_FILE_OFFSET + GPIO_FILE_SIZE)
+#define EDGE_FILE_HEADER      16
+#define EDGE_CAPACITY         1024
+#define PANEL_FILE_SIZE       (EDGE_FILE_OFFSET + EDGE_FILE_HEADER + 8 * EDGE_CAPACITY)
 
 /*
  * The GPIO block of the panel file: the pads as the host sees them, and the
@@ -101,15 +106,43 @@
  *                                         or a PWM channel)
  *  24 in,  GPIO0-31  28 in,  GPIO32-47    host -> guest: levels on the pads
  *  32 mask, GPIO0-31 36 mask, GPIO32-47   host -> guest: the pads it drives
+ *  40 pull-up, GPIO0-31    44 pull-up, GPIO32-47     the pads' pulls, from
+ *  48 pull-down, GPIO0-31  52 pull-down, GPIO32-47   PADS_BANK0 (version 3)
  *  64 duty[48]: per pad, 0..65536 the share of time it is high when a PWM
  *     channel drives it, 0xffffffff when it is not a PWM pad
  * A pad the guest drives reads back its own level; one the host drives reads
- * the host's; any other reads 0, as before the block existed.
+ * the host's; any other reads its pull: 1 with a pull-up alone, else 0.
+ *
+ * The edge log, at EDGE_FILE_OFFSET (version 3): every change of `out` and
+ * `oe`, in the order it happened, so a host that looks at the block every
+ * few milliseconds still sees each edge of a bit-banged line (a shift
+ * register's clock, a stepper driver's STEP). Little-endian:
+ *   0 magic 'VXEV'   4 capacity (records)   8 count (records ever written;
+ *     record i is at 16 + 8 * (i % capacity))   12 reserved
+ *  16 records, 64 bits each: bits 0-5 the pad, bit 6 the value, bit 7 the
+ *     kind (0: the level of a driven pad, 1: the pad starts (1) or stops (0)
+ *     being driven), bits 8-63 the guest's time in microseconds.
+ * A reader further behind than the capacity has lost records and takes the
+ * block's `out` and `oe` instead.
  */
 #define GPIO_MAGIC            0x4f495856   /* 'VXIO' */
+#define EDGE_MAGIC            0x56455856   /* 'VXEV' */
 #define RP2350_NUM_GPIO       48
 #define RP2350_IO_BANK0_BASE  0x40028000
 #define RP2350_PWM_BASE       0x400a8000
+#define RP2350_PADS_BANK0_BASE 0x40038000
+#define PAD_PDE               (1u << 2)
+#define PAD_PUE               (1u << 3)
+/* IO_BANK0 interrupts: 8 pads a register, 4 bits a pad (LEVEL_LOW,
+ * LEVEL_HIGH, EDGE_LOW, EDGE_HIGH); the raw INTR, then core 0's enable,
+ * force and status. */
+#define GPIO_IRQ_REGS         6
+#define IO_BANK0_INTR0        (RP2350_IO_BANK0_BASE + 0x230)
+#define IO_BANK0_PROC0_INTE0  (RP2350_IO_BANK0_BASE + 0x248)
+#define IO_BANK0_PROC0_INTF0  (RP2350_IO_BANK0_BASE + 0x260)
+#define IO_BANK0_PROC0_INTS0  (RP2350_IO_BANK0_BASE + 0x278)
+#define GPIO_IRQ_EDGES        0xccccccccu
+#define GPIO_HOST_POLL_US     1000
 #define RP2350_PWM_SLICES     12
 #define GPIO_FUNC_PWM         4
 #define GPIO_FUNC_SIO         5
@@ -129,6 +162,7 @@
 #define RP2350_NUM_IRQS       52
 #define RP2350_TIMER0_IRQ_0   0
 #define RP2350_TIMER1_IRQ_0   4
+#define RP2350_IO_BANK0_IRQ   21
 #define RP2350_UART0_IRQ      33
 #define RP2350_UART1_IRQ      34
 #define RP2350_I2C0_BASE      0x40090000
@@ -224,6 +258,17 @@ struct RaspiPico2MachineState {
     uint32_t gpio_out, gpio_hi_out, gpio_oe, gpio_hi_oe;
     uint32_t gpio_serial;
     GHashTable *sio_regs;
+    /* The pads' pulls (PADS_BANK0), and IO_BANK0's interrupts: the latched
+     * edge events of INTR, core 0's enable and force, the level each pad
+     * had when last looked at, and what the host drove then. */
+    uint32_t pull_up[2], pull_down[2];
+    uint32_t gpio_edges[GPIO_IRQ_REGS];
+    uint32_t gpio_inte[GPIO_IRQ_REGS], gpio_intf[GPIO_IRQ_REGS];
+    uint64_t pad_levels;
+    uint32_t host_in[4];
+    qemu_irq gpio_irq;
+    QEMUTimer *host_timer;
+    uint32_t edge_count;
 
     /* Watchdog: the counter LOAD starts, why the last reset was its own */
     QEMUTimer *wdt_timer;
@@ -262,10 +307,20 @@ static void rf_set(RP2350RegFile *rf, uint32_t addr, uint32_t v)
 
 /* The value a register without a model reads: what was written, with the
  * status bits the SDK polls for forced to "ready". */
+static uint32_t rp2350_gpio_intr(RaspiPico2MachineState *s, int r);
+
 static uint32_t rp2350_ready_bits(RaspiPico2MachineState *s, uint32_t a,
                                   uint32_t v, bool *known)
 {
     *known = true;
+    if (a >= IO_BANK0_INTR0 && a < IO_BANK0_INTR0 + 4 * GPIO_IRQ_REGS) {
+        return rp2350_gpio_intr(s, (a - IO_BANK0_INTR0) / 4);
+    }
+    if (a >= IO_BANK0_PROC0_INTS0 &&
+        a < IO_BANK0_PROC0_INTS0 + 4 * GPIO_IRQ_REGS) {
+        int r = (a - IO_BANK0_PROC0_INTS0) / 4;
+        return (rp2350_gpio_intr(s, r) | s->gpio_intf[r]) & s->gpio_inte[r];
+    }
     switch (a) {
     case 0x40000000:                    /* SYSINFO.CHIP_ID: RP2350 A2 */
         return 0x20004927;
@@ -429,6 +484,7 @@ static void rp2350_watchdog_start(RaspiPico2MachineState *s)
 }
 
 static void rp2350_gpio_publish(RaspiPico2MachineState *s);
+static void rp2350_gpio_irq_update(RaspiPico2MachineState *s);
 
 static void rp2350_rf_write(void *opaque, hwaddr off, uint64_t value,
                             unsigned size, uint32_t base)
@@ -473,6 +529,18 @@ static void rp2350_rf_write(void *opaque, hwaddr off, uint64_t value,
     if (a == WATCHDOG_REASON) {
         return;                                          /* read-only */
     }
+    if (a >= IO_BANK0_INTR0 && a < IO_BANK0_INTR0 + 4 * GPIO_IRQ_REGS) {
+        /* the edge events: written 1 to clear (gpio_acknowledge_irq) */
+        uint32_t written = (uint32_t)value << ((addr & 3) * 8);
+
+        s->gpio_edges[(a - IO_BANK0_INTR0) / 4] &= ~(written & GPIO_IRQ_EDGES);
+        rp2350_gpio_irq_update(s);
+        return;
+    }
+    if (a >= IO_BANK0_PROC0_INTS0 &&
+        a < IO_BANK0_PROC0_INTS0 + 4 * GPIO_IRQ_REGS) {
+        return;                                          /* read-only */
+    }
     if (a == WATCHDOG_CTRL) {
         if (v & WATCHDOG_CTRL_TRIGGER) {
             v &= ~WATCHDOG_CTRL_TRIGGER;                 /* self-clearing */
@@ -493,6 +561,23 @@ static void rp2350_rf_write(void *opaque, hwaddr off, uint64_t value,
     if ((a >= RP2350_IO_BANK0_BASE && a < RP2350_IO_BANK0_BASE + 8 * RP2350_NUM_GPIO + 8) ||
         (a >= RP2350_PWM_BASE && a < RP2350_PWM_BASE + 0x14 * RP2350_PWM_SLICES)) {
         rp2350_gpio_publish(s);
+    } else if (a >= RP2350_PADS_BANK0_BASE + 4 &&
+               a < RP2350_PADS_BANK0_BASE + 4 + 4 * RP2350_NUM_GPIO) {
+        int n = (a - RP2350_PADS_BANK0_BASE - 4) / 4;
+        uint32_t bit = 1u << (n & 31);
+
+        s->pull_up[n >> 5] = (s->pull_up[n >> 5] & ~bit) | (v & PAD_PUE ? bit : 0);
+        s->pull_down[n >> 5] = (s->pull_down[n >> 5] & ~bit) | (v & PAD_PDE ? bit : 0);
+        rp2350_gpio_publish(s);
+        rp2350_gpio_irq_update(s);
+    } else if (a >= IO_BANK0_PROC0_INTE0 &&
+               a < IO_BANK0_PROC0_INTE0 + 4 * GPIO_IRQ_REGS) {
+        s->gpio_inte[(a - IO_BANK0_PROC0_INTE0) / 4] = v;
+        rp2350_gpio_irq_update(s);
+    } else if (a >= IO_BANK0_PROC0_INTF0 &&
+               a < IO_BANK0_PROC0_INTF0 + 4 * GPIO_IRQ_REGS) {
+        s->gpio_intf[(a - IO_BANK0_PROC0_INTF0) / 4] = v;
+        rp2350_gpio_irq_update(s);
     }
 }
 
@@ -698,20 +783,88 @@ static uint32_t rp2350_pwm_duty(RaspiPico2MachineState *s, int n)
 }
 
 /* GPIO_IN (hi = GPIO32-47): a pad the guest drives reads its own level, a
- * pad the host drives the host's, any other 0. */
+ * pad the host drives the host's, any other its pull (1 with a pull-up
+ * alone: Pin.PULL_UP with nothing on the pad). */
 static uint32_t rp2350_gpio_in(RaspiPico2MachineState *s, int hi)
 {
     uint32_t out = hi ? s->gpio_hi_out : s->gpio_out;
     uint32_t oe = hi ? s->gpio_hi_oe : s->gpio_oe;
-    uint32_t v = out & oe;
+    uint32_t in = 0, mask = 0;
 
     if (s->panel_map) {
         uint8_t *g = s->panel_map + GPIO_FILE_OFFSET;
-        uint32_t in = ldl_le_p(g + (hi ? 28 : 24));
-        uint32_t mask = ldl_le_p(g + (hi ? 36 : 32));
-        v |= in & mask & ~oe;
+        in = ldl_le_p(g + (hi ? 28 : 24));
+        mask = ldl_le_p(g + (hi ? 36 : 32));
+    }
+    return ((out & oe) | (in & mask & ~oe) |
+            (s->pull_up[hi] & ~s->pull_down[hi] & ~mask & ~oe)) &
+           (hi ? 0xffff : 0xffffffff);
+}
+
+/* INTR register r: the edge events latched since they were last cleared,
+ * and the level events as the pads are now. */
+static uint32_t rp2350_gpio_intr(RaspiPico2MachineState *s, int r)
+{
+    uint32_t v = s->gpio_edges[r];
+
+    for (int i = 0; i < 8; i++) {
+        v |= ((s->pad_levels >> (8 * r + i)) & 1 ? 2u : 1u) << (4 * i);
     }
     return v;
+}
+
+/* Look at the pads again: latch an edge event for each one that changed
+ * (Pin.irq), and drive IO_IRQ_BANK0 from what core 0 enabled. Called after
+ * anything that can move a pad or the enables. */
+static void rp2350_gpio_irq_update(RaspiPico2MachineState *s)
+{
+    uint64_t now = rp2350_gpio_in(s, 0) | ((uint64_t)rp2350_gpio_in(s, 1) << 32);
+    uint64_t changed = now ^ s->pad_levels;
+    bool pending = false;
+
+    while (changed) {
+        int n = ctz64(changed);
+
+        changed &= changed - 1;
+        s->gpio_edges[n >> 3] |= ((now >> n) & 1 ? 8u : 4u) << (4 * (n & 7));
+    }
+    s->pad_levels = now;
+    for (int r = 0; r < GPIO_IRQ_REGS; r++) {
+        if ((rp2350_gpio_intr(s, r) | s->gpio_intf[r]) & s->gpio_inte[r]) {
+            pending = true;
+        }
+    }
+    qemu_set_irq(s->gpio_irq, pending);
+}
+
+/* The levels the host drives change in the file without a word to the
+ * machine: look at them a thousand times a second of guest time. */
+static void rp2350_host_poll(void *opaque)
+{
+    RaspiPico2MachineState *s = opaque;
+    uint8_t *g = s->panel_map + GPIO_FILE_OFFSET;
+    uint32_t now[4] = { ldl_le_p(g + 24), ldl_le_p(g + 28),
+                        ldl_le_p(g + 32), ldl_le_p(g + 36) };
+
+    if (memcmp(now, s->host_in, sizeof(now))) {
+        memcpy(s->host_in, now, sizeof(now));
+        rp2350_gpio_irq_update(s);
+    }
+    timer_mod(s->host_timer,
+              qemu_clock_get_us(QEMU_CLOCK_VIRTUAL) + GPIO_HOST_POLL_US);
+}
+
+/* One more record in the edge log. */
+static void rp2350_edge_log(RaspiPico2MachineState *s, int pad, bool direction,
+                            bool value)
+{
+    uint8_t *e = s->panel_map + EDGE_FILE_OFFSET;
+    uint64_t rec = (uint64_t)pad | (value ? 0x40 : 0) | (direction ? 0x80 : 0) |
+                   ((uint64_t)qemu_clock_get_us(QEMU_CLOCK_VIRTUAL) << 8);
+
+    stq_le_p(e + EDGE_FILE_HEADER + 8 * (s->edge_count % EDGE_CAPACITY), rec);
+    smp_wmb();
+    stl_le_p(e + 8, ++s->edge_count);
 }
 
 static void rp2350_sio_gpio_write(RaspiPico2MachineState *s, hwaddr off,
@@ -772,9 +925,27 @@ static void rp2350_gpio_publish(RaspiPico2MachineState *s)
         }
     }
     for (int w = 0; w < 2; w++) {
-        if (ldl_le_p(g + 8 + 4 * w) != out[w] || ldl_le_p(g + 16 + 4 * w) != oe[w]) {
+        uint32_t was_out = ldl_le_p(g + 8 + 4 * w), was_oe = ldl_le_p(g + 16 + 4 * w);
+        uint32_t dir = was_oe ^ oe[w];
+        /* a level is an edge on a pad that is driven: when it changes, and
+         * when the pad starts being driven */
+        uint32_t level = ((was_out ^ out[w]) | dir) & oe[w];
+
+        if (was_out != out[w] || dir) {
+            for (uint32_t m = dir; m; m &= m - 1) {
+                rp2350_edge_log(s, 32 * w + ctz32(m), true, (oe[w] >> ctz32(m)) & 1);
+            }
+            for (uint32_t m = level; m; m &= m - 1) {
+                rp2350_edge_log(s, 32 * w + ctz32(m), false, (out[w] >> ctz32(m)) & 1);
+            }
             stl_le_p(g + 8 + 4 * w, out[w]);
             stl_le_p(g + 16 + 4 * w, oe[w]);
+            changed = true;
+        }
+        if (ldl_le_p(g + 40 + 4 * w) != s->pull_up[w] ||
+            ldl_le_p(g + 48 + 4 * w) != s->pull_down[w]) {
+            stl_le_p(g + 40 + 4 * w, s->pull_up[w]);
+            stl_le_p(g + 48 + 4 * w, s->pull_down[w]);
             changed = true;
         }
     }
@@ -830,6 +1001,7 @@ static void rp2350_sio_write(void *opaque, hwaddr off, uint64_t value,
         if (was[0] != s->gpio_out || was[1] != s->gpio_hi_out ||
             was[2] != s->gpio_oe || was[3] != s->gpio_hi_oe) {
             rp2350_gpio_publish(s);
+            rp2350_gpio_irq_update(s);
         }
         return;
     }
@@ -934,8 +1106,14 @@ static void rp2350_panel_map_file(RaspiPico2MachineState *s)
     }
     memset(s->panel_map, 0, PANEL_FILE_HEADER);
     stl_le_p(s->panel_map + 0, PANEL_MAGIC);
-    stl_le_p(s->panel_map + 4, 2);
-    memset(s->panel_map + GPIO_FILE_OFFSET, 0, GPIO_FILE_SIZE);
+    stl_le_p(s->panel_map + 4, 3);
+    memset(s->panel_map + GPIO_FILE_OFFSET, 0,
+           GPIO_FILE_SIZE + EDGE_FILE_HEADER + 8 * EDGE_CAPACITY);
+    stl_le_p(s->panel_map + EDGE_FILE_OFFSET + 4, EDGE_CAPACITY);
+    stl_le_p(s->panel_map + EDGE_FILE_OFFSET, EDGE_MAGIC);
+    /* The GPIO magic last: it is what tells the host the block and the log
+     * are there to be read and written. */
+    smp_wmb();
     stl_le_p(s->panel_map + GPIO_FILE_OFFSET, GPIO_MAGIC);
     rp2350_gpio_publish(s);
 }
@@ -1262,6 +1440,11 @@ static void rp2350_machine_reset(void *opaque)
     timer_del(s->wdt_timer);
 
     s->gpio_out = s->gpio_hi_out = s->gpio_oe = s->gpio_hi_oe = 0;
+    memset(s->pull_up, 0, sizeof(s->pull_up));
+    memset(s->pull_down, 0, sizeof(s->pull_down));
+    memset(s->gpio_edges, 0, sizeof(s->gpio_edges));
+    memset(s->gpio_inte, 0, sizeof(s->gpio_inte));
+    memset(s->gpio_intf, 0, sizeof(s->gpio_intf));
     s->qmi_cmd = 0;
     s->qmi_index = 0;
     s->qmi_rx_head = s->qmi_rx_count = 0;
@@ -1279,6 +1462,9 @@ static void rp2350_machine_reset(void *opaque)
         rp2350_timer_update_irq(tm);
     }
     rp2350_gpio_publish(s);
+    rp2350_gpio_irq_update(s);
+    memset(s->gpio_edges, 0, sizeof(s->gpio_edges));     /* not the reset's own */
+    rp2350_gpio_irq_update(s);
 }
 
 static void raspi_pico2_init(MachineState *machine)
@@ -1377,6 +1563,14 @@ static void raspi_pico2_init(MachineState *machine)
     object_property_set_link(OBJECT(&s->armv7m), "memory", OBJECT(sysmem),
                              &error_abort);
     sysbus_realize(SYS_BUS_DEVICE(&s->armv7m), &error_fatal);
+
+    /* GPIO interrupts (Pin.irq), and the look at what the host drives */
+    s->gpio_irq = qdev_get_gpio_in(armv7m, RP2350_IO_BANK0_IRQ);
+    if (s->panel_map) {
+        s->host_timer = timer_new_us(QEMU_CLOCK_VIRTUAL, rp2350_host_poll, s);
+        timer_mod(s->host_timer,
+                  qemu_clock_get_us(QEMU_CLOCK_VIRTUAL) + GPIO_HOST_POLL_US);
+    }
 
     /* UARTs */
     for (int i = 0; i < 2; i++) {
