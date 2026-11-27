@@ -11,7 +11,7 @@
  *  - 520 KiB SRAM, 16 MiB XIP flash with its uncached aliases, loaded from
  *    -kernel (UF2 or raw image);
  *  - UART0/1 (PL011), TIMER0/1 (alarms and interrupts), SIO (GPIO, FIFO,
- *    spinlocks);
+ *    spinlocks), the watchdog (a reset by TRIGGER or by its counter);
  *  - every other APB/AHB peripheral as register storage honouring the
  *    atomic XOR/SET/CLR aliases, with the ready/done bits the SDK waits on
  *    (resets, oscillators, PLLs, clock muxes).
@@ -44,6 +44,7 @@
 #include "hw/core/irq.h"
 #include "hw/core/sysbus.h"
 #include "system/address-spaces.h"
+#include "system/reset.h"
 #include "system/runstate.h"
 #include "system/system.h"
 #include "target/arm/cpu.h"
@@ -112,6 +113,16 @@
 #define RP2350_PWM_SLICES     12
 #define GPIO_FUNC_PWM         4
 #define GPIO_FUNC_SIO         5
+
+/* WATCHDOG: CTRL (TIME in bits 23:0), LOAD, REASON, SCRATCH0-7 */
+#define WATCHDOG_CTRL         0x400d8000
+#define WATCHDOG_LOAD         0x400d8004
+#define WATCHDOG_REASON       0x400d8008
+#define WATCHDOG_SCRATCH0     0x400d800c
+#define WATCHDOG_CTRL_ENABLE  (1u << 30)
+#define WATCHDOG_CTRL_TRIGGER (1u << 31)
+#define WATCHDOG_REASON_TIMER 1
+#define WATCHDOG_REASON_FORCE 2
 #define PANEL_MAGIC           0x42465856   /* 'VXFB' */
 #define PANEL_REG_MAGIC       0x4e505856   /* 'VXPN' */
 
@@ -214,6 +225,11 @@ struct RaspiPico2MachineState {
     uint32_t gpio_serial;
     GHashTable *sio_regs;
 
+    /* Watchdog: the counter LOAD starts, why the last reset was its own */
+    QEMUTimer *wdt_timer;
+    uint32_t wdt_load;
+    uint32_t wdt_reason;
+
     /* ROM services */
     uint32_t svc_arg[4];
     uint32_t svc_result;
@@ -266,6 +282,15 @@ static uint32_t rp2350_ready_bits(RaspiPico2MachineState *s, uint32_t a,
         return v | 0x80000000;
     case 0x400e8018:                    /* ROSC.STATUS: stable, enabled */
         return v | 0x80001000;
+    case WATCHDOG_CTRL: {               /* TIME: what is left of the counter */
+        int64_t left = 0;
+
+        if (timer_pending(s->wdt_timer)) {
+            left = ((int64_t)timer_expire_time_ns(s->wdt_timer) -
+                    qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)) / 1000;
+        }
+        return (v & ~0xffffffu) | (uint32_t)MIN(MAX(left, 0), 0xffffff);
+    }
     }
     /* IO_QSPI.GPIO_QSPI_*_STATUS (every 8 bytes from 0x00): the pads idle
      * high, OUTTOPAD set (rp2_flash waits for the deasserted chip select). */
@@ -377,6 +402,32 @@ static uint64_t rp2350_rf_read(void *opaque, hwaddr off, unsigned size,
     return v >> ((off & 3) * 8);
 }
 
+/* ---- Watchdog ------------------------------------------------------------ */
+
+/*
+ * What machine.reset() and machine.WDT need: CTRL.TRIGGER resets at once
+ * (watchdog_reboot() with no delay), and with CTRL.ENABLE the counter that
+ * LOAD starts resets when it runs out (microseconds: the SDK gives the
+ * watchdog a 1 MHz tick). REASON says which one it was, and with the
+ * scratch registers it is what a reset leaves alone.
+ */
+static void rp2350_watchdog_reset(RaspiPico2MachineState *s, uint32_t reason)
+{
+    s->wdt_reason = reason;
+    qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
+}
+
+static void rp2350_watchdog_expired(void *opaque)
+{
+    rp2350_watchdog_reset(opaque, WATCHDOG_REASON_TIMER);
+}
+
+static void rp2350_watchdog_start(RaspiPico2MachineState *s)
+{
+    timer_mod(s->wdt_timer,
+              qemu_clock_get_us(QEMU_CLOCK_VIRTUAL) + s->wdt_load);
+}
+
 static void rp2350_gpio_publish(RaspiPico2MachineState *s);
 
 static void rp2350_rf_write(void *opaque, hwaddr off, uint64_t value,
@@ -418,6 +469,25 @@ static void rp2350_rf_write(void *opaque, hwaddr off, uint64_t value,
             s->qmi_rx_count++;
         }
         return;
+    }
+    if (a == WATCHDOG_REASON) {
+        return;                                          /* read-only */
+    }
+    if (a == WATCHDOG_CTRL) {
+        if (v & WATCHDOG_CTRL_TRIGGER) {
+            v &= ~WATCHDOG_CTRL_TRIGGER;                 /* self-clearing */
+            rp2350_watchdog_reset(s, WATCHDOG_REASON_FORCE);
+        }
+        if (!(v & WATCHDOG_CTRL_ENABLE)) {
+            timer_del(s->wdt_timer);
+        } else if (!(old & WATCHDOG_CTRL_ENABLE)) {
+            rp2350_watchdog_start(s);
+        }
+    } else if (a == WATCHDOG_LOAD) {
+        s->wdt_load = v & 0xffffff;
+        if (rf_get(&s->rf, WATCHDOG_CTRL) & WATCHDOG_CTRL_ENABLE) {
+            rp2350_watchdog_start(s);                    /* watchdog_update() */
+        }
     }
     rf_set(&s->rf, a, v);
     if ((a >= RP2350_IO_BANK0_BASE && a < RP2350_IO_BANK0_BASE + 8 * RP2350_NUM_GPIO + 8) ||
@@ -606,10 +676,11 @@ static uint32_t rp2350_gpio_funcsel(RaspiPico2MachineState *s, int n)
 
 /* The share of time PWM drives pad n high, 0..65536 (RP2350 datasheet,
  * 12.5: GPIO0-31 on slices 0-7, two pads per slice and wrapping at 16;
- * GPIO32-47 on slices 8-11; even pads channel A, odd ones B). */
+ * GPIO32-47 on slices 8-11, wrapping at 8; even pads channel A, odd ones
+ * B). The SDK's PWM_GPIO_SLICE_NUM. */
 static uint32_t rp2350_pwm_duty(RaspiPico2MachineState *s, int n)
 {
-    int slice = n < 32 ? (n >> 1) & 7 : 8 + ((n - 32) >> 1);
+    int slice = n < 32 ? (n >> 1) & 7 : 8 + ((n >> 1) & 3);
     uint32_t base = RP2350_PWM_BASE + 0x14 * slice;
     uint32_t csr = rf_get(&s->rf, base + 0x00);
     uint32_t cc = rf_get(&s->rf, base + 0x0c);
@@ -753,8 +824,13 @@ static void rp2350_sio_write(void *opaque, hwaddr off, uint64_t value,
 
     off &= 0x1ffff;
     if (off >= 0x010 && off <= 0x04c) {
+        uint32_t was[4] = { s->gpio_out, s->gpio_hi_out, s->gpio_oe, s->gpio_hi_oe };
+
         rp2350_sio_gpio_write(s, off, v);
-        rp2350_gpio_publish(s);
+        if (was[0] != s->gpio_out || was[1] != s->gpio_hi_out ||
+            was[2] != s->gpio_oe || was[3] != s->gpio_hi_oe) {
+            rp2350_gpio_publish(s);
+        }
         return;
     }
     if (off >= 0x100 && off < 0x180) {
@@ -1026,12 +1102,25 @@ static uint32_t rp2350_rom_call(RaspiPico2MachineState *s, uint32_t code)
         qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
         return 0;
     case ROM_CODE('G', 'S'): {  /* get_sys_info(buf, words, flags) */
-        /* SYS_INFO_CHIP_INFO (0x1): package, device id, wafer id. */
-        uint32_t out[4] = { a[2] & 0x1, 0, 0x2350cafe, 0x0c0ffee0 };
-        uint32_t n = MIN(a[1], 4u);
-        if (!(a[2] & 0x1)) {
-            n = MIN(n, 1u);
+        /* SYS_INFO_CHIP_INFO (0x1): package, device id, wafer id.
+         * SYS_INFO_BOOT_INFO (0x40): a normal boot (type 0) with no
+         * partition and no diagnostics, which is what makes
+         * watchdog_caused_reboot() believe WATCHDOG.REASON. */
+        uint32_t flags = a[2] & 0x41, out[8], n = 0;
+
+        out[n++] = flags;
+        if (flags & 0x1) {
+            out[n++] = 0;
+            out[n++] = 0x2350cafe;
+            out[n++] = 0x0c0ffee0;
         }
+        if (flags & 0x40) {
+            out[n++] = 0x00ff00ff;      /* partitions: none; boot type 0 */
+            out[n++] = 0;
+            out[n++] = 0;
+            out[n++] = 0;
+        }
+        n = MIN(n, a[1]);
         address_space_write(&address_space_memory, a[0],
                             MEMTXATTRS_UNSPECIFIED, out, n * 4);
         return n;
@@ -1143,6 +1232,55 @@ static void rp2350_load_image(RaspiPico2MachineState *s, const char *path)
 
 /* ---- Machine ----------------------------------------------------------- */
 
+/*
+ * A reset of the chip (its watchdog, the ROM's reboot): the registers, the
+ * pads and the timers start over, so a pad the firmware was driving (a PWM
+ * channel on a motor) is let go and the host sees it. The watchdog's
+ * scratch registers and its REASON are what a reset keeps. The CPU, the
+ * UARTs and the I2C controllers reset themselves.
+ */
+static void rp2350_machine_reset(void *opaque)
+{
+    RaspiPico2MachineState *s = opaque;
+    uint32_t scratch[8];
+
+    for (int i = 0; i < 8; i++) {
+        scratch[i] = rf_get(&s->rf, WATCHDOG_SCRATCH0 + 4 * i);
+    }
+    g_hash_table_remove_all(s->rf.regs);
+    g_hash_table_remove_all(s->sio_regs);
+    for (int i = 0; i < 8; i++) {
+        if (scratch[i]) {
+            rf_set(&s->rf, WATCHDOG_SCRATCH0 + 4 * i, scratch[i]);
+        }
+    }
+    if (s->wdt_reason) {
+        rf_set(&s->rf, WATCHDOG_REASON, s->wdt_reason);
+    }
+    s->wdt_reason = 0;
+    s->wdt_load = 0;
+    timer_del(s->wdt_timer);
+
+    s->gpio_out = s->gpio_hi_out = s->gpio_oe = s->gpio_hi_oe = 0;
+    s->qmi_cmd = 0;
+    s->qmi_index = 0;
+    s->qmi_rx_head = s->qmi_rx_count = 0;
+
+    for (int t = 0; t < 2; t++) {
+        RP2350Timer *tm = &s->timer[t];
+
+        for (int n = 0; n < 4; n++) {
+            timer_del(tm->alarm_timer[n]);
+            tm->alarm[n] = 0;
+        }
+        tm->armed = tm->intr = tm->inte = tm->intf = 0;
+        tm->latched_hi = 0;
+        tm->offset_us = -qemu_clock_get_us(QEMU_CLOCK_VIRTUAL);   /* counts from 0 */
+        rp2350_timer_update_irq(tm);
+    }
+    rp2350_gpio_publish(s);
+}
+
 static void raspi_pico2_init(MachineState *machine)
 {
     RaspiPico2MachineState *s = RASPI_PICO2_MACHINE(machine);
@@ -1156,6 +1294,7 @@ static void raspi_pico2_init(MachineState *machine)
     s->rf.regs = g_hash_table_new(NULL, NULL);
     s->rf.dbg_reads = g_hash_table_new(NULL, NULL);
     s->sio_regs = g_hash_table_new(NULL, NULL);
+    s->wdt_timer = timer_new_us(QEMU_CLOCK_VIRTUAL, rp2350_watchdog_expired, s);
 
     s->sysclk = clock_new(OBJECT(machine), "sysclk");
     clock_set_hz(s->sysclk, RP2350_SYS_HZ);
@@ -1299,6 +1438,7 @@ static void raspi_pico2_init(MachineState *machine)
     }
     /* The image's vector table is at the start of flash, where SVTOR points. */
     armv7m_load_kernel(s->armv7m.cpu, NULL, 0, 0);
+    qemu_register_reset(rp2350_machine_reset, s);
 }
 
 static char *raspi_pico2_get_panel_file(Object *obj, Error **errp)
