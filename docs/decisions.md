@@ -4,6 +4,21 @@ Decisions taken in this fork, newest first, each with its date and its reason. T
 fork's own: QEMU and 2xs/qemu-rp2040-pico have none like it, and QEMU's manual (the `.rst` files
 of this folder) does not include it.
 
+## 2026-12-08: QEMU's "Repo Lockdown" workflow is removed from this fork
+
+After it was switched off (the entry below), `.github/workflows/lockdown.yml` is taken out of the
+tree. Switched off, it did nothing, but the switch is a setting of the repository that no file
+shows: someone who turned the workflow on again, or a copy of this repository made elsewhere,
+would have had the fork's pull requests closed and locked with QEMU's note about a read-only
+mirror. This fork is not a mirror of QEMU and takes its changes by pull request.
+
+`MAINTAINERS` still names the file, under "Build and test automation": it is QEMU's list of who
+maintains what, read by `scripts/get_maintainer.pl`, and a line that matches no file does nothing
+there. It is left as upstream has it, one difference less to carry.
+
+At the next merge of upstream the file comes back only if upstream changed it meanwhile (git then
+asks, with a conflict): remove it again.
+
 ## 2026-12-08: QEMU's "Repo Lockdown" workflow is switched off in this fork
 
 `.github/workflows/lockdown.yml` came with QEMU's tree. QEMU keeps GitHub as a read-only mirror, so
