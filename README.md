@@ -8,9 +8,9 @@ QEMU with an RP2040 / Raspberry Pi Pico machine, taken from its branch
 **What it adds.** The `raspi-pico2` machine ([hw/arm/rp2350.c](hw/arm/rp2350.c)): a functional
 model of the RP2350, Arm side, for running Pico SDK firmware, MicroPython in particular, without
 the chip's mask ROM. Core 0 (a Cortex-M33 with FPU), 520 KiB of SRAM, 16 MiB of XIP flash loaded
-from `-kernel` (UF2 or raw image), UART0 and UART1, the timers, the SIO, the watchdog, the pads'
-pulls and the GPIO interrupts; every other peripheral is register storage with the bits the SDK
-waits on. Two machine options: `psram=on` for 8 MiB of PSRAM on the second QMI chip select, and
+from `-kernel` (UF2 or raw image), UART0 and UART1, I2C0 and I2C1, the timers, the SIO, the
+watchdog, the pads' pulls and the GPIO interrupts; a peripheral it does not model is register
+storage with the bits the SDK waits on. Two machine options: `psram=on` for 8 MiB of PSRAM on the second QMI chip select, and
 `panel-file=`, a file shared with a host program that holds the picture of a panel of up to
 480x480, the touches of its GT911 and the state of the pads (level, direction, PWM duty, pulls, an
 edge log).
